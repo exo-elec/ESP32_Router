@@ -16,8 +16,10 @@ idf_component_register(
         "../../../20_datalink/efr32_uart_mux.c"
         "../../../20_datalink/usb_host_link.c"
         "../../../30_network/zcl_efr32.c"
+        "../../../30_network/zb_mesh_registry.c"
         "../../../60_presentation/ws_json_codec.c"
         "../../../70_application/75_core/efr32_test_harness.c"
+        "../../../70_application/75_core/edge_rules.c"
     INCLUDE_DIRS
         "."
         "../../.."

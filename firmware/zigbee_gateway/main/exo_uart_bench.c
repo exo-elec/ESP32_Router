@@ -260,6 +260,58 @@ static uint8_t usb_link_ctrl_cb_impl(uint8_t        cmd,
         esp_err_t err = exo_gw_send_plug_onoff(short_addr, ep, onoff);
         return (err == ESP_OK) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BAD_ARGS;
     }
+    case USB_CTRL_CMD_GET_MESH: {
+        size_t n = gw_mesh_format_json((char *)reply_body, reply_cap);
+        *out_reply_len = (uint16_t)n;
+        return (n > 0u) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_MESH_SCAN: {
+        if ((body != NULL) && (body_len == 3u)) {
+            uint16_t target = (uint16_t)((uint16_t)body[0] | ((uint16_t)body[1] << 8u));
+            esp_err_t err = gw_mesh_rf_ping(target, body[2]);
+            return (err == ESP_OK) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+        }
+        uint16_t target = 0x0000u;
+        if ((body != NULL) && (body_len >= 2u)) {
+            target = (uint16_t)((uint16_t)body[0] | ((uint16_t)body[1] << 8u));
+        }
+        esp_err_t err = gw_mesh_scan(target);
+        return (err == ESP_OK) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_GET_RULES: {
+        size_t n = gw_rules_format_json((char *)reply_body, reply_cap);
+        *out_reply_len = (uint16_t)n;
+        return (n > 0u) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_SET_RULE: {
+        if ((body == NULL) || (body_len < 2u)) {
+            return HOST_CTRL_STATUS_BAD_ARGS;
+        }
+        uint8_t op = body[0];
+        uint8_t id = body[1];
+        if (op == 1u) { /* add */
+            if (body_len < 8u) {
+                return HOST_CTRL_STATUS_BAD_ARGS;
+            }
+            uint8_t trig = body[2];
+            uint16_t sh = (uint16_t)((uint16_t)body[3] | ((uint16_t)body[4] << 8u));
+            uint8_t ep = body[5];
+            uint8_t act = body[6];
+            uint8_t cd = body[7];
+            uint8_t new_id = gw_rule_add(trig, sh, ep, act, cd);
+            if (new_id == 0u) {
+                return HOST_CTRL_STATUS_BAD_ARGS;
+            }
+            reply_body[0] = new_id;
+            *out_reply_len = 1u;
+            return HOST_CTRL_STATUS_OK;
+        }
+        esp_err_t err = ESP_ERR_INVALID_ARG;
+        if (op == 0u) err = gw_rule_delete(id);
+        else if (op == 2u) err = gw_rule_set_enabled(id, true);
+        else if (op == 3u) err = gw_rule_set_enabled(id, false);
+        return (err == ESP_OK) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BAD_ARGS;
+    }
     default:
         return HOST_CTRL_STATUS_UNKNOWN_CMD;
     }
@@ -858,6 +910,83 @@ static int cmd_plug(int argc, char **argv)
     return (err == ESP_OK) ? 0 : 1;
 }
 
+static int cmd_mesh(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    char buf[2048];
+    size_t n = gw_mesh_format_json(buf, sizeof(buf));
+    if (n == 0u) {
+        printf("{\"error\":\"mesh_format_overflow\"}\n");
+        return 1;
+    }
+    printf("%s\n", buf);
+    return 0;
+}
+
+static int cmd_mesh_scan(int argc, char **argv)
+{
+    uint16_t target = (argc >= 2) ? (uint16_t)strtoul(argv[1], NULL, 0) : 0x0000u;
+    esp_err_t err = gw_mesh_scan(target);
+    printf("mesh-scan 0x%04x -> %s\n", (unsigned)target, esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
+static int cmd_rf_ping(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: rf-ping <short_hex> [ep]\n");
+        return 1;
+    }
+    uint16_t target = (uint16_t)strtoul(argv[1], NULL, 0);
+    uint8_t ep = (argc >= 3) ? (uint8_t)atoi(argv[2]) : 1u;
+    esp_err_t err = gw_mesh_rf_ping(target, ep);
+    printf("rf-ping 0x%04x ep=%u -> %s\n", (unsigned)target, (unsigned)ep, esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
+static int cmd_rules(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    char buf[1024];
+    size_t n = gw_rules_format_json(buf, sizeof(buf));
+    if (n == 0u) {
+        printf("{\"error\":\"rules_format_overflow\"}\n");
+        return 1;
+    }
+    printf("%s\n", buf);
+    return 0;
+}
+
+static int cmd_rule_add(int argc, char **argv)
+{
+    if (argc < 5) {
+        printf("Usage: rule-add <trig(1..6)> <short_hex> <ep> <off|on|toggle> [cooldown_s]\n");
+        return 1;
+    }
+    uint8_t trig = (uint8_t)atoi(argv[1]);
+    uint16_t sh = (uint16_t)strtoul(argv[2], NULL, 0);
+    uint8_t ep = (uint8_t)atoi(argv[3]);
+    uint8_t act = (strcmp(argv[4], "off") == 0 || strcmp(argv[4], "0") == 0) ? 0u :
+                  (strcmp(argv[4], "on") == 0 || strcmp(argv[4], "1") == 0) ? 1u : 2u;
+    uint8_t cd = (argc >= 6) ? (uint8_t)atoi(argv[5]) : 10u;
+    uint8_t id = gw_rule_add(trig, sh, ep, act, cd);
+    printf("rule-add id=%u\n", (unsigned)id);
+    return (id > 0u) ? 0 : 1;
+}
+
+static int cmd_rule_del(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: rule-del <id>\n");
+        return 1;
+    }
+    esp_err_t err = gw_rule_delete((uint8_t)atoi(argv[1]));
+    printf("rule-del %s -> %s\n", argv[1], esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
 static void register_console_commands(void)
 {
     const esp_console_cmd_t cmds[] = {
@@ -883,6 +1012,12 @@ static void register_console_commands(void)
         { .command = "zcl-ext-sim",  .help = "Bench loopback 0xFC00 ext telemetry",   .func = &cmd_zcl_ext_sim },
         { .command = "plug",         .help = "Zigbee Smart Plug On/Off: plug <addr> <ep> <on|off|toggle>", .func = &cmd_plug },
         { .command = "led",          .help = "Control D10 Green/D11 Blue LEDs: led <auto|on|off|blink>", .func = &cmd_led },
+        { .command = "mesh",         .help = "Print Zigbee mesh roster, repeaters & RF/WS latency JSON", .func = &cmd_mesh },
+        { .command = "mesh-scan",    .help = "Run ZDO Mgmt_Lqi_req neighbor/repeater scan & RF ping", .func = &cmd_mesh_scan },
+        { .command = "rf-ping",      .help = "Measure Zigbee RF RTT latency: rf-ping <addr> [ep]",    .func = &cmd_rf_ping },
+        { .command = "rules",        .help = "Print deterministic local edge automation rules JSON",   .func = &cmd_rules },
+        { .command = "rule-add",     .help = "Add local rule: rule-add <trig> <addr> <ep> <act> [cd]", .func = &cmd_rule_add },
+        { .command = "rule-del",     .help = "Delete local edge rule: rule-del <id>",                  .func = &cmd_rule_del },
     };
     for (size_t i = 0; i < (sizeof(cmds) / sizeof(cmds[0])); i++) {
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmds[i]));

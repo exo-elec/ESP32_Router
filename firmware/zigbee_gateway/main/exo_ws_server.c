@@ -20,17 +20,22 @@
 
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #include "zigbee_gateway.h"
 
-static const char *TAG = "EXO_WS";
+static const char *TAG = "WS_SERVER";
 
-#define EXO_WS_MAX_CLIENTS      4
+#define EXO_WS_MAX_CLIENTS      8
 #define EXO_WS_MAX_RX_FRAME     1024
-#define EXO_WS_MAX_TX_FRAME     1280
+#define EXO_WS_MAX_TX_FRAME     2048
+#define WS_PING_INTERVAL_US     15000000ULL
+#define WS_MAX_MISSED_PONGS     3u
 
 static httpd_handle_t s_server = NULL;
 static int s_client_fds[EXO_WS_MAX_CLIENTS];
+static uint8_t s_client_missed_pongs[EXO_WS_MAX_CLIENTS];
+static esp_timer_handle_t s_ping_timer = NULL;
 
 typedef struct {
     httpd_handle_t hd;
@@ -42,6 +47,7 @@ static void client_fds_reset(void)
 {
     for (int i = 0; i < EXO_WS_MAX_CLIENTS; i++) {
         s_client_fds[i] = -1;
+        s_client_missed_pongs[i] = 0u;
     }
 }
 
@@ -66,6 +72,7 @@ static void client_fd_register(int fd)
     for (int i = 0; i < EXO_WS_MAX_CLIENTS; i++) {
         if (s_client_fds[i] < 0) {
             s_client_fds[i] = fd;
+            s_client_missed_pongs[i] = 0u;
             return;
         }
     }
@@ -76,7 +83,65 @@ static void client_fd_remove(int fd)
     for (int i = 0; i < EXO_WS_MAX_CLIENTS; i++) {
         if (s_client_fds[i] == fd) {
             s_client_fds[i] = -1;
+            s_client_missed_pongs[i] = 0u;
         }
+    }
+}
+
+static void client_fd_mark_pong(int fd)
+{
+    for (int i = 0; i < EXO_WS_MAX_CLIENTS; i++) {
+        if (s_client_fds[i] == fd) {
+            s_client_missed_pongs[i] = 0u;
+            return;
+        }
+    }
+}
+
+static void ws_ping_work_cb(void *arg)
+{
+    httpd_handle_t hd = (httpd_handle_t)arg;
+    char ts_buf[16];
+    int ts_len = snprintf(ts_buf, sizeof(ts_buf), "%lu", (unsigned long)exo_gw_now_ms());
+    if (ts_len <= 0) {
+        return;
+    }
+    httpd_ws_frame_t ping;
+    memset(&ping, 0, sizeof(ping));
+    ping.payload = (uint8_t *)ts_buf;
+    ping.len = (size_t)ts_len;
+    ping.type = HTTPD_WS_TYPE_PING;
+
+    for (int i = 0; i < EXO_WS_MAX_CLIENTS; i++) {
+        int fd = s_client_fds[i];
+        if (fd < 0) {
+            continue;
+        }
+        if (httpd_ws_get_fd_info(hd, fd) != HTTPD_WS_CLIENT_WEBSOCKET) {
+            s_client_fds[i] = -1;
+            s_client_missed_pongs[i] = 0u;
+            continue;
+        }
+        if (s_client_missed_pongs[i] >= WS_MAX_MISSED_PONGS) {
+            ESP_LOGW(TAG, "Evicting unresponsive WebSocket client fd=%d", fd);
+            s_client_fds[i] = -1;
+            s_client_missed_pongs[i] = 0u;
+            (void)httpd_sess_trigger_close(hd, fd);
+            continue;
+        }
+        s_client_missed_pongs[i]++;
+        if (httpd_ws_send_frame_async(hd, fd, &ping) != ESP_OK) {
+            s_client_fds[i] = -1;
+            s_client_missed_pongs[i] = 0u;
+        }
+    }
+}
+
+static void ws_ping_timer_cb(void *arg)
+{
+    (void)arg;
+    if ((s_server != NULL) && (exo_ws_server_client_count() > 0u)) {
+        (void)httpd_queue_work(s_server, ws_ping_work_cb, s_server);
     }
 }
 
@@ -147,18 +212,48 @@ static esp_err_t ws_vitals_handler(httpd_req_t *req)
     if (ret != ESP_OK) {
         return ret;
     }
-    if ((ws_pkt.len == 0) || (ws_pkt.len >= EXO_WS_MAX_RX_FRAME)) {
+    if (ws_pkt.type == HTTPD_WS_TYPE_CLOSE) {
+        client_fd_remove(httpd_req_to_sockfd(req));
+        return ESP_OK;
+    }
+    if (ws_pkt.len >= EXO_WS_MAX_RX_FRAME) {
         return ESP_OK;
     }
 
     char rx_buf[EXO_WS_MAX_RX_FRAME];
     char reply_buf[EXO_WS_MAX_TX_FRAME];
-    ws_pkt.payload = (uint8_t *)rx_buf;
-    ret = httpd_ws_recv_frame(req, &ws_pkt, ws_pkt.len);
-    if (ret != ESP_OK) {
-        return ret;
+    rx_buf[0] = '\0';
+    if (ws_pkt.len > 0) {
+        ws_pkt.payload = (uint8_t *)rx_buf;
+        ret = httpd_ws_recv_frame(req, &ws_pkt, ws_pkt.len);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+        rx_buf[ws_pkt.len] = '\0';
     }
-    rx_buf[ws_pkt.len] = '\0';
+
+    if (ws_pkt.type == HTTPD_WS_TYPE_PING) {
+        httpd_ws_frame_t pong;
+        memset(&pong, 0, sizeof(pong));
+        pong.type = HTTPD_WS_TYPE_PONG;
+        pong.payload = (uint8_t *)rx_buf;
+        pong.len = ws_pkt.len;
+        return httpd_ws_send_frame(req, &pong);
+    }
+    if (ws_pkt.type == HTTPD_WS_TYPE_PONG) {
+        client_fd_mark_pong(httpd_req_to_sockfd(req));
+        if (ws_pkt.len > 0) {
+            uint32_t sent_ms = (uint32_t)strtoul(rx_buf, NULL, 10);
+            uint32_t delta = (uint32_t)(exo_gw_now_ms() - sent_ms);
+            if (delta < 30000UL) {
+                gw_mesh_record_ws_rtt((uint16_t)delta);
+            }
+        }
+        return ESP_OK;
+    }
+    if (ws_pkt.len == 0) {
+        return ESP_OK;
+    }
 
     exo_gw_runtime_t *rt = exo_gw_get_runtime();
     size_t reply_len = 0;
@@ -340,6 +435,76 @@ static esp_err_t api_time_sync_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, resp);
 }
 
+static esp_err_t api_mesh_handler(httpd_req_t *req)
+{
+    char *buf = (char *)malloc(EXO_WS_MAX_TX_FRAME);
+    if (buf == NULL) {
+        return httpd_resp_send_500(req);
+    }
+    size_t len = gw_mesh_format_json(buf, EXO_WS_MAX_TX_FRAME);
+    esp_err_t err;
+    if (len == 0u) {
+        free(buf);
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    err = httpd_resp_send(req, buf, (ssize_t)len);
+    free(buf);
+    return err;
+}
+
+static esp_err_t api_mesh_scan_handler(httpd_req_t *req)
+{
+    esp_err_t err = gw_mesh_scan(0x0000u);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, (err == ESP_OK) ? "{\"ok\":true}" : "{\"ok\":false}");
+}
+
+static esp_err_t api_rules_get_handler(httpd_req_t *req)
+{
+    char buf[1024];
+    size_t len = gw_rules_format_json(buf, sizeof(buf));
+    if (len == 0u) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, buf, (ssize_t)len);
+}
+
+static esp_err_t api_rules_post_handler(httpd_req_t *req)
+{
+    char qbuf[160];
+    char op[16] = {0};
+    char vbuf[24] = {0};
+    httpd_resp_set_type(req, "application/json");
+    if ((httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) != ESP_OK) ||
+        (httpd_query_key_value(qbuf, "op", op, sizeof(op)) != ESP_OK)) {
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"missing_op\"}");
+    }
+    if (strcmp(op, "add") == 0) {
+        uint8_t trig = 0u, ep = 1u, act = 1u, cd = 10u;
+        uint16_t sh = 0u;
+        if (httpd_query_key_value(qbuf, "trig", vbuf, sizeof(vbuf)) == ESP_OK) trig = (uint8_t)atoi(vbuf);
+        if (httpd_query_key_value(qbuf, "short", vbuf, sizeof(vbuf)) == ESP_OK) sh = (uint16_t)strtoul(vbuf, NULL, 0);
+        if (httpd_query_key_value(qbuf, "ep", vbuf, sizeof(vbuf)) == ESP_OK) ep = (uint8_t)atoi(vbuf);
+        if (httpd_query_key_value(qbuf, "act", vbuf, sizeof(vbuf)) == ESP_OK) act = (uint8_t)atoi(vbuf);
+        if (httpd_query_key_value(qbuf, "cd", vbuf, sizeof(vbuf)) == ESP_OK) cd = (uint8_t)atoi(vbuf);
+        uint8_t id = gw_rule_add(trig, sh, ep, act, cd);
+        char resp[64];
+        snprintf(resp, sizeof(resp), "{\"ok\":%s,\"id\":%u}", (id > 0u) ? "true" : "false", (unsigned)id);
+        return httpd_resp_sendstr(req, resp);
+    }
+    if (httpd_query_key_value(qbuf, "id", vbuf, sizeof(vbuf)) == ESP_OK) {
+        uint8_t id = (uint8_t)atoi(vbuf);
+        esp_err_t err = ESP_ERR_INVALID_ARG;
+        if (strcmp(op, "del") == 0) err = gw_rule_delete(id);
+        else if (strcmp(op, "en") == 0) err = gw_rule_set_enabled(id, true);
+        else if (strcmp(op, "dis") == 0) err = gw_rule_set_enabled(id, false);
+        return httpd_resp_sendstr(req, (err == ESP_OK) ? "{\"ok\":true}" : "{\"ok\":false}");
+    }
+    return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"bad_args\"}");
+}
+
 esp_err_t exo_ws_server_start(uint16_t port)
 {
     if (s_server != NULL) {
@@ -350,7 +515,9 @@ esp_err_t exo_ws_server_start(uint16_t port)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = port;
     cfg.close_fn = on_close_fd;
-    cfg.max_uri_handlers = 12;
+    cfg.max_open_sockets = 10;
+    cfg.lru_purge_enable = true;
+    cfg.max_uri_handlers = 16;
     cfg.stack_size = 8192;
 
     esp_err_t err = httpd_start(&s_server, &cfg);
@@ -365,6 +532,7 @@ esp_err_t exo_ws_server_start(uint16_t port)
         .handler = ws_vitals_handler,
         .user_ctx = NULL,
         .is_websocket = true,
+        .handle_ws_control_frames = true,
     };
     static const httpd_uri_t uri_status = {
         .uri = "/api/v1/status",
@@ -411,6 +579,26 @@ esp_err_t exo_ws_server_start(uint16_t port)
         .method = HTTP_POST,
         .handler = api_test_start_handler,
     };
+    static const httpd_uri_t uri_mesh = {
+        .uri = "/api/v1/mesh",
+        .method = HTTP_GET,
+        .handler = api_mesh_handler,
+    };
+    static const httpd_uri_t uri_mesh_scan = {
+        .uri = "/api/v1/mesh/scan",
+        .method = HTTP_POST,
+        .handler = api_mesh_scan_handler,
+    };
+    static const httpd_uri_t uri_rules_get = {
+        .uri = "/api/v1/rules",
+        .method = HTTP_GET,
+        .handler = api_rules_get_handler,
+    };
+    static const httpd_uri_t uri_rules_post = {
+        .uri = "/api/v1/rules",
+        .method = HTTP_POST,
+        .handler = api_rules_post_handler,
+    };
 
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_ws));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_status));
@@ -422,13 +610,33 @@ esp_err_t exo_ws_server_start(uint16_t port)
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_report));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_permit));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_test_start));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_mesh));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_mesh_scan));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_rules_get));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_rules_post));
 
-    ESP_LOGI(TAG, "Listening on port %u (WS /vitals + REST /api/v1/*)", (unsigned)port);
+    if (s_ping_timer == NULL) {
+        const esp_timer_create_args_t pt_args = {
+            .callback = &ws_ping_timer_cb,
+            .name = "ws_ping",
+        };
+        if (esp_timer_create(&pt_args, &s_ping_timer) == ESP_OK) {
+            (void)esp_timer_start_periodic(s_ping_timer, WS_PING_INTERVAL_US);
+        }
+    }
+
+    ESP_LOGI(TAG, "Listening on port %u (WS /vitals max %d clients + Ping/Pong RTT + REST /api/v1/*)",
+             (unsigned)port, EXO_WS_MAX_CLIENTS);
     return ESP_OK;
 }
 
 void exo_ws_server_stop(void)
 {
+    if (s_ping_timer != NULL) {
+        (void)esp_timer_stop(s_ping_timer);
+        (void)esp_timer_delete(s_ping_timer);
+        s_ping_timer = NULL;
+    }
     if (s_server != NULL) {
         httpd_stop(s_server);
         s_server = NULL;

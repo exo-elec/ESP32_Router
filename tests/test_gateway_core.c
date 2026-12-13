@@ -25,8 +25,10 @@
 #include "10_phy/bsp_s3h2_v12.h"
 #include "20_datalink/efr32_uart_mux.h"
 #include "20_datalink/usb_host_link.h"
+#include "30_network/zb_mesh_registry.h"
 #include "30_network/zcl_efr32.h"
 #include "60_presentation/ws_json_codec.h"
+#include "70_application/75_core/edge_rules.h"
 #include "70_application/75_core/efr32_test_harness.h"
 
 #define CHECK(cond) do { \
@@ -1185,6 +1187,101 @@ static int test_zcl_exo_mfg_and_ext_fail_closed(void)
     return 0;
 }
 
+static int test_zb_mesh_and_edge_rules(void)
+{
+    zb_mesh_registry_t reg;
+    edge_rules_engine_t eng;
+    zcl_efr32_snapshot_t snap;
+    edge_rule_fire_t fires[EDGE_RULES_MAX];
+    static const uint8_t ieee_coord[8] = { 0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u, 0x70u, 0x80u };
+    static const uint8_t ieee_radar[8] = { 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u };
+    static const uint8_t ieee_plug[8]  = { 0xA1u, 0xB2u, 0xC3u, 0xD4u, 0xE5u, 0xF6u, 0x07u, 0x08u };
+    uint16_t rtt_ms = 0u;
+    uint8_t r_fall = 0u;
+    uint8_t r_bed = 0u;
+    char jbuf[2048];
+    size_t n;
+
+    zb_mesh_init(&reg);
+    CHECK(zb_mesh_upsert_device(&reg, 0x0000u, ieee_coord, ZB_ROLE_COORDINATOR, ZB_DEV_GENERIC, "Coordinator-S3H2", 1000UL) == 0);
+    CHECK(zb_mesh_upsert_device(&reg, 0x1234u, ieee_radar, ZB_ROLE_ROUTER, ZB_DEV_RADAR, "Bedroom-Radar", 1100UL) == 1);
+    CHECK(zb_mesh_upsert_device(&reg, 0x5678u, ieee_plug,  ZB_ROLE_ROUTER, ZB_DEV_SMART_PLUG, "Hallway-Plug", 1200UL) == 2);
+    CHECK(zb_mesh_device_count(&reg, 1u) == 3u);
+    CHECK(zb_mesh_router_count(&reg) == 2u);
+
+    /* RF RX + RTT ping EMA + WS RTT + ZDO neighbor LQI topology */
+    zb_mesh_on_rx(&reg, 0x1234u, 240u, -42, 1300UL);
+    zb_mesh_mark_ping_sent(&reg, 0x1234u, 2000UL);
+    CHECK(zb_mesh_on_ping_reply(&reg, 0x1234u, 2024UL, &rtt_ms) == 0);
+    CHECK(rtt_ms == 24u);
+    zb_mesh_mark_ping_sent(&reg, 0x1234u, 3000UL);
+    CHECK(zb_mesh_on_ping_reply(&reg, 0x1234u, 3040UL, &rtt_ms) == 0);
+    CHECK(rtt_ms == 40u);
+    CHECK(zb_mesh_find(&reg, 0x1234u)->max_rtt_ms == 40u);
+
+    zb_mesh_record_ws_rtt(&reg, 6u);
+    zb_mesh_record_e2e_us(&reg, 310UL);
+    zb_mesh_begin_scan(&reg, 3100UL);
+    CHECK(zb_mesh_upsert_neighbor(&reg, 0x0000u, 0x1234u, 240u, 1u, ZB_REL_CHILD, 1u, 1u) == 0);
+    CHECK(zb_mesh_upsert_neighbor(&reg, 0x1234u, 0x5678u, 195u, 2u, ZB_REL_SIBLING, 1u, 0u) == 1);
+    CHECK(zb_mesh_find(&reg, 0x5678u)->hop_count == 2u);
+
+    n = zb_mesh_format_json(&reg, 0x6C4Du, 13u, 3200UL, jbuf, sizeof(jbuf));
+    CHECK(n > 0u);
+    CHECK(strstr(jbuf, "\"routers\":2") != NULL);
+    CHECK(strstr(jbuf, "\"ws_rtt_last_ms\":6") != NULL);
+    CHECK(strstr(jbuf, "\"e2e_zcl_to_ws_us\":310") != NULL);
+    CHECK(strstr(jbuf, "\"dst\":\"0x5678\"") != NULL);
+
+    /* Stale sweep (> 120 s) must mark silent devices offline but never Coordinator */
+    CHECK(zb_mesh_tick_stale(&reg, 200000UL) == 2u);
+    CHECK(zb_mesh_find(&reg, 0x0000u)->online == 1u);
+    CHECK(zb_mesh_find(&reg, 0x1234u)->online == 0u);
+
+    /* Deterministic local edge automation rules (transition-triggered + cooldown + fail-closed stale) */
+    edge_rules_init(&eng);
+    r_fall = edge_rules_add(&eng, EDGE_TRIG_FALL_ALERT, 0x5678u, 1u, EDGE_ACT_PLUG_ON, 15u);
+    r_bed  = edge_rules_add(&eng, EDGE_TRIG_BED_EXIT,   0x5678u, 1u, EDGE_ACT_PLUG_TOGGLE, 10u);
+    CHECK((r_fall == 1u) && (r_bed == 2u));
+
+    memset(&snap, 0, sizeof(snap));
+    snap.occupied = 1u;
+    snap.link_stale = 1u;
+    snap.fall_alert = 1u;
+    /* Stale link MUST never fire local rules */
+    CHECK(edge_rules_evaluate(&eng, &snap, 5000UL, fires, EDGE_RULES_MAX) == 0u);
+
+    /* Fresh FALL_ALERT fires immediately */
+    snap.link_stale = 0u;
+    CHECK(edge_rules_evaluate(&eng, &snap, 6000UL, fires, EDGE_RULES_MAX) == 1u);
+    CHECK((fires[0].rule_id == r_fall) && (fires[0].target_short == 0x5678u) && (fires[0].action == EDGE_ACT_PLUG_ON));
+
+    /* Sustained fall (no rising edge) does NOT re-fire */
+    CHECK(edge_rules_evaluate(&eng, &snap, 7000UL, fires, EDGE_RULES_MAX) == 0u);
+
+    /* Clear then re-trigger inside 15 s cooldown MUST be blocked */
+    snap.fall_alert = 0u;
+    CHECK(edge_rules_evaluate(&eng, &snap, 8000UL, fires, EDGE_RULES_MAX) == 0u);
+    snap.fall_alert = 1u;
+    CHECK(edge_rules_evaluate(&eng, &snap, 10000UL, fires, EDGE_RULES_MAX) == 0u);
+
+    /* After 15 s cooldown elapses -> fires again! */
+    snap.fall_alert = 0u;
+    (void)edge_rules_evaluate(&eng, &snap, 22000UL, fires, EDGE_RULES_MAX);
+    snap.fall_alert = 1u;
+    CHECK(edge_rules_evaluate(&eng, &snap, 23000UL, fires, EDGE_RULES_MAX) == 1u);
+
+    /* Disable / delete rules & verify JSON */
+    CHECK(edge_rules_set_enabled(&eng, r_bed, 0u) == 0);
+    n = edge_rules_format_json(&eng, jbuf, sizeof(jbuf));
+    CHECK(n > 0u);
+    CHECK(strstr(jbuf, "\"trigger\":\"FALL_ALERT\"") != NULL);
+    CHECK(strstr(jbuf, "\"fire_count\":2") != NULL);
+    CHECK(edge_rules_delete(&eng, r_bed) == 0);
+
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if ((argc == 3) && (strcmp(argv[1], "--verify-sync-golden") == 0)) {
@@ -1210,7 +1307,8 @@ int main(int argc, char **argv)
     CHECK(test_dtc_debug_and_persist() == 0);
     CHECK(test_usb_host_link_and_flutter_cmds() == 0);
     CHECK(test_zcl_exo_mfg_and_ext_fail_closed() == 0);
+    CHECK(test_zb_mesh_and_edge_rules() == 0);
 
-    printf("PASS: test_gateway_core (BSP V1.2, UART mux, ZCL EP1-6 + 0xFC00 fail-closed, WS JSON, 7-gate HIL, DTC/Persist/Debug, USB host_frame)\n");
+    printf("PASS: test_gateway_core (BSP V1.2, UART mux, ZCL EP1-6 + 0xFC00, Mesh/RTT, Edge Rules, WS JSON, HIL, DTC/Persist, USB host_frame)\n");
     return 0;
 }

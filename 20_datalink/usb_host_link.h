@@ -52,7 +52,11 @@ extern "C" {
 #define USB_CTRL_CMD_GET_NET          0x1Au /* reply: JSON array of eth/sta IPv4 interfaces */
 #define USB_CTRL_CMD_GET_ZCL          0x1Bu /* reply: EFR32_Flutter VitalsReading JSON snapshot */
 #define USB_CTRL_CMD_PLUG_ONOFF       0x1Cu /* req: [short_lo, short_hi, ep, onoff(0|1|2)] */
+#define USB_CTRL_CMD_GET_MESH         0x1Du /* reply: zb_mesh_format_json UTF-8 (roster + LQI + RTT) */
+#define USB_CTRL_CMD_MESH_SCAN        0x1Eu /* req: empty or [short_lo, short_hi]; ZDO LQI + RF ping */
 #define USB_CTRL_CMD_EXIT_FRAMED      0x1Fu /* sends OK then returns USB2 to plain ASCII CLI */
+#define USB_CTRL_CMD_GET_RULES        0x20u /* reply: edge_rules_format_json UTF-8 */
+#define USB_CTRL_CMD_SET_RULE         0x21u /* req: [op(0=del,1=add,2=en,3=dis), id, trig, sh_lo, sh_hi, ep, act, cd_s] */
 
 /* SET_RELAY_MASK (0x03) subscription bitmask (u16 LE). */
 #define USB_RELAY_BIT_ZIGBEE_SYNC     0x0001u /* Stream 1: 32 B sync_proto v2 from Zigbee ZCL */
@@ -64,7 +68,7 @@ extern "C" {
 /* Queue & buffer sizes (static zero-heap). */
 #define USB_LINK_RX_PAYLOAD_MAX       1024u
 #define USB_LINK_CTRL_DEPTH           4u
-#define USB_LINK_CTRL_SLOT_MAX        1280u
+#define USB_LINK_CTRL_SLOT_MAX        2048u
 #define USB_LINK_CLI_TX_BUF           512u
 #define USB_LINK_CLI_CHUNK_MAX        256u
 #define USB_LINK_RELAY_DEPTH          8u

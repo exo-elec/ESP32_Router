@@ -37,6 +37,7 @@
 #include "esp_zigbee.h"
 #include "ezbee/zha.h"
 #include "ezbee/zdo/zdo_bind_mgmt.h"
+#include "ezbee/zdo/zdo_nwk_mgmt.h"
 #include "ezbee/zcl/zcl_general_cmd.h"
 #include "ezbee/zcl/cluster/analog_input_desc.h"
 #include "ezbee/zcl/cluster/custom.h"
@@ -74,12 +75,16 @@ void exo_gw_publish_current_vitals(void)
     size_t len = 0;
     bool have_sync = false;
     zcl_efr32_snapshot_t snap;
+    edge_rule_fire_t fires[EDGE_RULES_MAX];
+    size_t fire_count = 0u;
+    uint32_t now_ms = exo_gw_now_ms();
     int64_t t0 = esp_timer_get_time();
 
     if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
         zcl_efr32_snapshot(&s_rt.zcl, &snap);
         len = ws_codec_format_vitals_json(&s_rt.ws_codec, &snap, json_buf, sizeof(json_buf));
         have_sync = (zcl_efr32_pack_sync_frame(&snap, s_sync_seq++, sync_frame) == 0);
+        fire_count = edge_rules_evaluate(&s_rt.rules, &snap, now_ms, fires, EDGE_RULES_MAX);
         xSemaphoreGive(s_rt.lock);
     }
     gw_prof_record_us(GW_PROF_SLOT_WS_FORMAT, (uint32_t)(esp_timer_get_time() - t0));
@@ -89,9 +94,23 @@ void exo_gw_publish_current_vitals(void)
     if (len > 0) {
         int64_t t1 = esp_timer_get_time();
         exo_ws_server_broadcast_text(json_buf, len);
-        gw_prof_record_us(GW_PROF_SLOT_WS_BROADCAST, (uint32_t)(esp_timer_get_time() - t1));
+        int64_t t2 = esp_timer_get_time();
+        gw_prof_record_us(GW_PROF_SLOT_WS_BROADCAST, (uint32_t)(t2 - t1));
+        if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(20)) == pdTRUE) {
+            zb_mesh_record_e2e_us(&s_rt.mesh, (uint32_t)(t2 - t0));
+            xSemaphoreGive(s_rt.lock);
+        }
         g_gw_debug_monitor.ws_tx_seq++;
         exo_board_io_pulse_activity();
+    }
+    for (size_t i = 0u; i < fire_count; i++) {
+        ESP_LOGI(TAG, "Local rule #%u fired (%s -> 0x%04hx ep=%u %s)",
+                 (unsigned)fires[i].rule_id,
+                 edge_rules_trigger_name(fires[i].trigger),
+                 fires[i].target_short,
+                 (unsigned)fires[i].target_ep,
+                 edge_rules_action_name(fires[i].action));
+        (void)exo_gw_send_plug_onoff(fires[i].target_short, fires[i].target_ep, fires[i].action);
     }
 }
 
@@ -293,6 +312,165 @@ esp_err_t exo_gw_send_exo_ir_tx(uint16_t short_addr, const zcl_exo_ir_tx_t *ir)
     return send_exo_mfg_cmd(short_addr, ZCL_EXO_CMD_IR_TX, buf, ZCL_EXO_IR_TX_BYTES);
 }
 
+/* ========================= v0.5.0 Mesh Topology, RF/WS Latency & Edge Rules ========================= */
+
+static void lqi_req_cb(const ezb_zdo_nwk_mgmt_lqi_req_result_t *result, void *user_ctx)
+{
+    uint16_t src_short = (uint16_t)(uintptr_t)user_ctx;
+    if ((result == NULL) || (result->error != EZB_ERR_NONE) || (result->rsp == NULL)) {
+        ESP_LOGW(TAG, "ZDO Mgmt_Lqi_req from 0x%04hx failed", src_short);
+        return;
+    }
+    const ezb_zdp_nwk_mgmt_lqi_rsp_field_t *rsp = result->rsp;
+    uint32_t now_ms = exo_gw_now_ms();
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        for (uint8_t i = 0u; i < rsp->neighbor_table_list_count; i++) {
+            const ezb_zdp_nwk_mgmt_lqi_neighbor_table_entry_t *e = &rsp->neighbor_table_list[i];
+            uint8_t role = (e->device_type == 0u) ? ZB_ROLE_COORDINATOR :
+                           (e->device_type == 1u) ? ZB_ROLE_ROUTER : ZB_ROLE_END_DEVICE;
+            (void)zb_mesh_upsert_device(&s_rt.mesh, e->nwk_addr, e->extended_addr.u8, role,
+                                        (role == ZB_ROLE_ROUTER) ? ZB_DEV_REPEATER : ZB_DEV_GENERIC,
+                                        NULL, now_ms);
+            (void)zb_mesh_upsert_neighbor(&s_rt.mesh, src_short, e->nwk_addr, e->lqa,
+                                          e->device_depth, e->affinity,
+                                          e->rx_on_when_idle, e->permit_joining);
+        }
+        xSemaphoreGive(s_rt.lock);
+    }
+    ESP_LOGI(TAG, "ZDO LQI scan 0x%04hx: %u/%u neighbors",
+             src_short, (unsigned)rsp->neighbor_table_list_count, (unsigned)rsp->neighbor_table_entries);
+}
+
+size_t gw_mesh_format_json(char *out, size_t cap)
+{
+    size_t n = 0u;
+    uint32_t now_ms = exo_gw_now_ms();
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        n = zb_mesh_format_json(&s_rt.mesh, s_rt.pan_id, s_rt.channel, now_ms, out, cap);
+        xSemaphoreGive(s_rt.lock);
+    }
+    return n;
+}
+
+esp_err_t gw_mesh_rf_ping(uint16_t target_short, uint8_t dst_ep)
+{
+    if (!s_rt.network_formed || (target_short == 0x0000u)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint16_t attr_id = EZB_ZCL_ATTR_BASIC_ZCL_VERSION_ID;
+    ezb_zcl_read_attr_cmd_t req;
+    memset(&req, 0, sizeof(req));
+    req.cmd_ctrl.dst_addr.addr_mode = EZB_ADDR_MODE_SHORT;
+    req.cmd_ctrl.dst_addr.u.short_addr = target_short;
+    req.cmd_ctrl.dst_ep = (dst_ep > 0u) ? dst_ep : 1u;
+    req.cmd_ctrl.src_ep = ESP_ZIGBEE_CUSTOM_GATEWAY_EP_ID;
+    req.cmd_ctrl.cluster_id = EZB_ZCL_CLUSTER_ID_BASIC;
+    req.cmd_ctrl.fc.direction = 0u;
+    req.payload.attr_number = 1u;
+    req.payload.attr_field = &attr_id;
+
+    uint32_t now_ms = exo_gw_now_ms();
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        zb_mesh_mark_ping_sent(&s_rt.mesh, target_short, now_ms);
+        xSemaphoreGive(s_rt.lock);
+    }
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    ezb_err_t err = ezb_zcl_read_attr_cmd_req(&req);
+    esp_zigbee_lock_release();
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        zb_mesh_on_tx(&s_rt.mesh, target_short, (err == EZB_ERR_NONE) ? 1u : 0u);
+        xSemaphoreGive(s_rt.lock);
+    }
+    return (err == EZB_ERR_NONE) ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t gw_mesh_scan(uint16_t target_short)
+{
+    if (!s_rt.network_formed) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint32_t now_ms = exo_gw_now_ms();
+    uint16_t ping_list[ZB_MESH_MAX_DEVICES];
+    size_t ping_cnt = 0u;
+
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (target_short == 0x0000u) {
+            zb_mesh_begin_scan(&s_rt.mesh, now_ms);
+        }
+        for (size_t i = 0u; i < ZB_MESH_MAX_DEVICES; i++) {
+            const zb_mesh_device_t *d = &s_rt.mesh.devices[i];
+            if (d->used && d->online && (d->short_addr != 0x0000u)) {
+                ping_list[ping_cnt++] = d->short_addr;
+            }
+        }
+        xSemaphoreGive(s_rt.lock);
+    }
+
+    ezb_zdo_nwk_mgmt_lqi_req_t lqi_req;
+    memset(&lqi_req, 0, sizeof(lqi_req));
+    lqi_req.dst_nwk_addr = target_short;
+    lqi_req.field.start_index = 0u;
+    lqi_req.cb = lqi_req_cb;
+    lqi_req.user_ctx = (void *)(uintptr_t)target_short;
+
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    ezb_err_t err = ezb_zdo_nwk_mgmt_lqi_req(&lqi_req);
+    esp_zigbee_lock_release();
+
+    for (size_t i = 0u; i < ping_cnt; i++) {
+        (void)gw_mesh_rf_ping(ping_list[i], 1u);
+    }
+    return (err == EZB_ERR_NONE) ? ESP_OK : ESP_FAIL;
+}
+
+void gw_mesh_record_ws_rtt(uint16_t rtt_ms)
+{
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        zb_mesh_record_ws_rtt(&s_rt.mesh, rtt_ms);
+        xSemaphoreGive(s_rt.lock);
+    }
+}
+
+size_t gw_rules_format_json(char *out, size_t cap)
+{
+    size_t n = 0u;
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        n = edge_rules_format_json(&s_rt.rules, out, cap);
+        xSemaphoreGive(s_rt.lock);
+    }
+    return n;
+}
+
+uint8_t gw_rule_add(uint8_t trigger, uint16_t target_short, uint8_t target_ep, uint8_t action, uint8_t cooldown_s)
+{
+    uint8_t id = 0u;
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        id = edge_rules_add(&s_rt.rules, trigger, target_short, target_ep, action, cooldown_s);
+        xSemaphoreGive(s_rt.lock);
+    }
+    return id;
+}
+
+esp_err_t gw_rule_set_enabled(uint8_t rule_id, bool enabled)
+{
+    int rc = -1;
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        rc = edge_rules_set_enabled(&s_rt.rules, rule_id, enabled ? 1u : 0u);
+        xSemaphoreGive(s_rt.lock);
+    }
+    return (rc == 0) ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+esp_err_t gw_rule_delete(uint8_t rule_id)
+{
+    int rc = -1;
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        rc = edge_rules_delete(&s_rt.rules, rule_id);
+        xSemaphoreGive(s_rt.lock);
+    }
+    return (rc == 0) ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
 static void stale_check_timer_cb(void *arg)
 {
     (void)arg;
@@ -308,6 +486,7 @@ static void stale_check_timer_cb(void *arg)
 
     if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(50)) == pdTRUE) {
         became_stale = (zcl_efr32_tick(&s_rt.zcl, now_ms) != 0u);
+        (void)zb_mesh_tick_stale(&s_rt.mesh, now_ms);
         zcl_efr32_snapshot(&s_rt.zcl, &snap);
         gw_dtc_get_status(s_rt.persist.diag.dtc_words, &dstat);
 
@@ -487,8 +666,21 @@ static esp_err_t exo_init_netif_async(void)
 #endif
 
     ESP_ERROR_CHECK(mdns_init());
-    ESP_ERROR_CHECK(mdns_hostname_set("exo-zb-gw"));
-    (void)mdns_service_add("EXO Zigbee Gateway", "_http", "_tcp", CONFIG_EXO_WS_SERVER_PORT, NULL, 0);
+    ESP_ERROR_CHECK(mdns_hostname_set("zigbee-gw"));
+    ESP_ERROR_CHECK(mdns_instance_name_set("Zigbee 3.0 Gateway V1.2"));
+    {
+        mdns_txt_item_t txt[] = {
+            { "fw",     ESP32_ROUTER_FW_VER_STR },
+            { "xy",     "0.5" },
+            { "ws",     "/vitals" },
+            { "hw",     ESP32_ROUTER_HW_REV_STR },
+            { "serial", s_rt.persist.id.serial },
+        };
+        (void)mdns_service_add("Zigbee Gateway", "_zigbee-gw", "_tcp",
+                               CONFIG_EXO_WS_SERVER_PORT, txt, sizeof(txt) / sizeof(txt[0]));
+        (void)mdns_service_add("Zigbee Gateway HTTP", "_http", "_tcp",
+                               CONFIG_EXO_WS_SERVER_PORT, txt, sizeof(txt) / sizeof(txt[0]));
+    }
 
     /* Start WebSocket/REST server immediately and bring up Ethernet/Wi-Fi asynchronously
      * so unplugging the LAN cable never blocks Zigbee or USB2 console bring-up. */
@@ -631,10 +823,16 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
                 ESP_ERROR_CHECK(ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_FORMATION));
             } else {
                 ezb_bdb_open_network(180);
+                ezb_extaddr_t self_ieee;
+                memset(&self_ieee, 0, sizeof(self_ieee));
+                ezb_nwk_get_extended_address(&self_ieee);
                 if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
                     s_rt.pan_id = ezb_nwk_get_panid();
                     s_rt.channel = ezb_nwk_get_current_channel();
                     s_rt.network_formed = true;
+                    (void)zb_mesh_upsert_device(&s_rt.mesh, 0x0000u, self_ieee.u8,
+                                                ZB_ROLE_COORDINATOR, ZB_DEV_GENERIC,
+                                                "Coordinator-S3H2", exo_gw_now_ms());
                     efr32_test_harness_on_permit_join(&s_rt.test_harness, exo_gw_now_ms());
                     xSemaphoreGive(s_rt.lock);
                 }
@@ -649,11 +847,17 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
         ezb_bdb_comm_status_t status = *((ezb_bdb_comm_status_t *)ezb_app_signal_get_params(app_signal));
         if (status == EZB_BDB_STATUS_SUCCESS) {
             ezb_extpanid_t ext_pan;
+            ezb_extaddr_t self_ieee;
+            memset(&self_ieee, 0, sizeof(self_ieee));
             ezb_nwk_get_extended_panid(&ext_pan);
+            ezb_nwk_get_extended_address(&self_ieee);
             if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
                 s_rt.pan_id = ezb_nwk_get_panid();
                 s_rt.channel = ezb_nwk_get_current_channel();
                 s_rt.network_formed = true;
+                (void)zb_mesh_upsert_device(&s_rt.mesh, 0x0000u, self_ieee.u8,
+                                            ZB_ROLE_COORDINATOR, ZB_DEV_GENERIC,
+                                            "Coordinator-S3H2", exo_gw_now_ms());
                 efr32_test_harness_on_permit_join(&s_rt.test_harness, exo_gw_now_ms());
                 xSemaphoreGive(s_rt.lock);
             }
@@ -671,9 +875,12 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
     } break;
     case EZB_ZDO_SIGNAL_DEVICE_ANNCE: {
         const ezb_zdo_signal_device_annce_params_t *p = ezb_app_signal_get_params(app_signal);
-        ESP_LOGI(TAG, "EFR32/Zigbee node joined or rejoined (short=0x%04hx)", p->short_addr);
+        ESP_LOGI(TAG, "Zigbee node joined or rejoined (short=0x%04hx)", p->short_addr);
         if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+            uint8_t role = (p->capability & 0x02u) ? ZB_ROLE_ROUTER : ZB_ROLE_END_DEVICE;
             s_rt.last_efr32_short = p->short_addr;
+            (void)zb_mesh_upsert_device(&s_rt.mesh, p->short_addr, p->device_addr.u8,
+                                        role, ZB_DEV_RADAR, NULL, exo_gw_now_ms());
             efr32_test_harness_on_device_join(&s_rt.test_harness, p->short_addr, exo_gw_now_ms());
             xSemaphoreGive(s_rt.lock);
         }
@@ -682,6 +889,10 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
     } break;
     case EZB_ZDO_SIGNAL_LEAVE_INDICATION: {
         const ezb_zdo_signal_leave_indication_params_t *p = ezb_app_signal_get_params(app_signal);
+        if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+            zb_mesh_on_leave(&s_rt.mesh, p->short_addr);
+            xSemaphoreGive(s_rt.lock);
+        }
         ESP_LOGI(TAG, "Zigbee node 0x%04hx left network", p->short_addr);
     } break;
     case EZB_NWK_SIGNAL_PERMIT_JOIN_STATUS: {
@@ -726,6 +937,7 @@ static void handle_zcl_report_attr(ezb_zcl_cmd_report_attr_message_t *message)
     bool updated = false;
 
     if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        zb_mesh_on_rx(&s_rt.mesh, hdr->src_addr.u.short_addr, hdr->lqi, hdr->rssi, now_ms);
         ezb_zcl_report_attr_variable_t *var = message->in.variables;
         while (var != NULL) {
             size_t vlen = zcl_attr_wire_len(var->attr_type);
@@ -880,6 +1092,22 @@ static void esp_zigbee_zcl_core_action_handler(ezb_zcl_core_action_callback_id_t
             msg->out.result = process_exo_mfg_cmd(msg->in.header, msg->in.payload, msg->in.payload_size);
         }
     } break;
+    case EZB_ZCL_CORE_READ_ATTR_RSP_CB_ID: {
+        ezb_zcl_cmd_read_attr_rsp_message_t *rsp = (ezb_zcl_cmd_read_attr_rsp_message_t *)message;
+        if ((rsp != NULL) && (rsp->in.header != NULL)) {
+            uint16_t src = rsp->in.header->src_addr.u.short_addr;
+            uint16_t rtt_ms = 0u;
+            uint32_t now_ms = exo_gw_now_ms();
+            if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+                zb_mesh_on_rx(&s_rt.mesh, src, rsp->in.header->lqi, rsp->in.header->rssi, now_ms);
+                if (zb_mesh_on_ping_reply(&s_rt.mesh, src, now_ms, &rtt_ms) == 0) {
+                    ESP_LOGI(TAG, "Zigbee RF ping 0x%04hx RTT=%u ms (LQI=%u RSSI=%d)",
+                             src, (unsigned)rtt_ms, (unsigned)rsp->in.header->lqi, (int)rsp->in.header->rssi);
+                }
+                xSemaphoreGive(s_rt.lock);
+            }
+        }
+    } break;
     case EZB_ZCL_CORE_DEFAULT_RSP_CB_ID:
         break;
     default:
@@ -999,9 +1227,11 @@ void app_main(void)
     ESP_ERROR_CHECK(s_rt.lock != NULL ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(exo_persist_nvs_boot(&s_rt.persist));
     zcl_efr32_init(&s_rt.zcl);
+    zb_mesh_init(&s_rt.mesh);
     efr32_uart_mux_init(&s_rt.uart_mux);
     ws_codec_init(&s_rt.ws_codec);
     efr32_test_harness_init(&s_rt.test_harness);
+    edge_rules_init(&s_rt.rules);
 
     const esp_timer_create_args_t timer_args = {
         .callback = &stale_check_timer_cb,

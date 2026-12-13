@@ -1,0 +1,11 @@
+# Simultaneous Zigbee + Matter Bridge 8 MB Flash Partition Table (probed on V1.2 S3 rev v0.2)
+# Name,       Type, SubType,  Offset,   Size,   Flags
+nvs,          data, nvs,      0x9000,   0xC000,
+otadata,      data, ota,      0x15000,  0x2000,
+phy_init,     data, phy,      0x17000,  0x1000,
+nvs_keys,     data, nvs_keys, 0x18000,  0x1000,
+fctry,        data, nvs,      0x19000,  0x6000,
+zb_fct,       data, fat,      0x1F000,  0x1000,
+ota_0,        app,  ota_0,    0x20000,  0x340000,
+ota_1,        app,  ota_1,    0x360000, 0x340000,
+rcp_fw,       data, spiffs,   0x6A0000, 0xA0000,

@@ -17,8 +17,10 @@ SRCS = [
     '20_datalink/efr32_uart_mux.c',
     '20_datalink/usb_host_link.c',
     '30_network/zcl_efr32.c',
+    '30_network/zb_mesh_registry.c',
     '60_presentation/ws_json_codec.c',
     '70_application/75_core/efr32_test_harness.c',
+    '70_application/75_core/edge_rules.c',
     'tests/test_gateway_core.c',
 ]
 
@@ -81,6 +83,14 @@ MUTANTS = [
      'if (qual >= ZCL_EFR32_MIN_QUALITY_PCT) {', 'if (1) {'),
     ('exo_mfg_allow_control_char_cli', '00_common/zcl_exo_mfg.c',
      'if ((ch < 0x20u) || (ch > 0x7Eu))', 'if (0)'),
+    ('mesh_disable_stale_expiry', '30_network/zb_mesh_registry.c',
+     'if ((uint32_t)(now_ms - d->last_seen_ms) > ZB_MESH_STALE_MS)', 'if (0)'),
+    ('mesh_expire_coordinator', '30_network/zb_mesh_registry.c',
+     'if (!d->used || !d->online || (d->role == ZB_ROLE_COORDINATOR))', 'if (!d->used || !d->online)'),
+    ('rules_fire_when_link_stale', '70_application/75_core/edge_rules.c',
+     'if ((eng == NULL) || (snap == NULL) || (snap->link_stale != 0u))', 'if ((eng == NULL) || (snap == NULL))'),
+    ('rules_disable_cooldown_guard', '70_application/75_core/edge_rules.c',
+     'if (r->has_fired && ((uint32_t)(now_ms - r->last_fire_ms) < cd_ms))', 'if (0)'),
 ]
 
 

@@ -14,7 +14,7 @@
 </h3>
 
 [![Branch](https://img.shields.io/badge/Branch-dev%2FS3H2-blue)](https://github.com/exo-elec/ESP32_Router/tree/dev/S3H2)
-[![Version](https://img.shields.io/badge/Version-v0.4.0%20(x.y%3D0.4)-28734f)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v0.5.0%20(x.y%3D0.5)-28734f)](CHANGELOG.md)
 [![Hardware](https://img.shields.io/badge/Hardware-V1.2%20(S3%2BH2%2BW5500)-green)](docs/hardware/BSP-V1.2.md)
 [![Bench](https://img.shields.io/badge/Live%20Board-COM12%20USB2%20Verified-brightgreen)](docs/HANDOFF.md)
 
@@ -22,11 +22,11 @@
 
 ------
 
-> **2026-12-13 (`v0.4.0`, live-verified on physical V1.2 board `COM12`):**
-> - **Host & CI gate (`python3 tools/run_checks.py`):** PASS — `check_pinmux` (20 header + 20 `sdkconfig` pins), `check_layers` (26 OSI files / 30 strictly upward includes), `check_c89` (12 `.c` + 14 standalone `.h`), `check_configs` (`9/9` byte-identical files with `EFR32_Zigbee`, `ESP32_HOST x.y=0.4` locked), `3` golden wire vectors (`sync_proto`, `host_frame`, `zcl_exo_mfg`), `EFR32_Flutter` `VitalsReading.fromJson()` contract, and **`28/28` mutants killed (`0` survivors)**.
-> - **Real ESP-IDF `v5.5.5` dual-chip builds:** `firmware/rcp_h2/build/esp_ot_rcp.bin` (`0x338c0` B, 80% free, with `D10/D11` LED mirror) packed automatically into `firmware/zigbee_gateway/build/exo_zigbee_gateway.bin` (`0x12b6b0` B, 53% free) + `rcp_fw.bin`.
-> - **Physical V1.2 board (`COM12`, `S3-7C4FAD82F490`, single USB2 cable):** Flashed `v0.4.0` without erase; `AUTO_UPDATE_RCP` automatically reflashed `ESP32-H2` over `GPIO7/8/17/18` (`openthread-esp32/b774170f-b678a4f; esp32h2; 2026-12-13 11:36:42 UTC`); verified live blinking `D10` Green + `D11` Blue LEDs (`led blink` / `led auto`), `W5500` `20 MHz` SPI2 + `ETH_EVENT` PHY tracking (`example_netif_eth`), live `v0.3.0 → v0.4.0` A/B NVS upgrade counter (`upgrades=2`, `boot=#6`), full 2nd-gen `0xFC00` `zcl-ext-sim` → `EFR32_Flutter` JSON, and `0` CRC errors / `0` seq gaps over multiplexed `host_frame` v1.
-> - **Pending next bench test:** Live RJ45 cable DHCP link test (`eth_phy=UP 100Mbps full`) and over-the-air join of a physical `EFR32_Zigbee` (`dev/B520`) sensor board. Upstream `main` remains untouched at `espressif/esp-thread-br` (`14fee1d`).
+> **2026-12-13 (`v0.5.0`, live-verified on physical V1.2 board `COM12`):**
+> - **Host gate (`python3 tools/run_checks.py`):** PASS — `check_pinmux` (20 header + 20 `sdkconfig` pins), `check_layers` (`30` OSI files / `33` strictly upward includes), `check_c89` (`14` `.c` + `16` standalone `.h`), `check_configs` (`9/9` byte-identical files with `EFR32_Zigbee`, `ESP32_HOST x.y=0.5` locked), `3` golden wire vectors, `EFR32_Flutter` `VitalsReading.fromJson()` contract, and **`32/32` mutants killed (`0` survivors)**.
+> - **Real ESP-IDF `v5.5.5` dual-chip builds:** `firmware/rcp_h2/build/esp_ot_rcp.bin` (`0x338c0` B, 80% free, with `D10/D11` LED mirror) packed automatically into `firmware/zigbee_gateway/build/exo_zigbee_gateway.bin` (`0x12e2e0` B, 53% free) + `rcp_fw.bin`.
+> - **Physical V1.2 board (`COM12`, `S3-7C4FAD82F490`, single USB2 cable):** Flashed `v0.5.0` without erase (`upgrades=3`, `boot=#7`); verified live Zigbee 3.0 Coordinator mesh roster (`IEEE 1051dbfffe672ac9`, `PAN=0x6C4D`, `ch=13`), ZDO `Mgmt_Lqi_req` repeater/neighbor scan (`mesh-scan`), offline-capable local edge rule execution (`FALL_ALERT → Smart Plug ON` fired live on silicon, `379 µs` ZCL→WS pipeline latency), 8-client WS Ping/Pong RTT + zero-conf mDNS `zigbee-gw.local` (`_zigbee-gw._tcp`), blinking `D10` Green + `D11` Blue LEDs, `W5500` `20 MHz` SPI2 + `ETH_EVENT`, and `0.34 s` zero-click `ESP32_HOST v0.5.0` auto-connect (`0` CRC errors / `0` seq gaps).
+> - **Simultaneous Zigbee + Matter:** Official [`espressif/esp-matter/examples/bridge_apps/zigbee_bridge`](https://github.com/espressif/esp-matter/tree/main/examples/bridge_apps/zigbee_bridge) scaffold added at [`firmware/matter_zigbee_bridge/`](firmware/matter_zigbee_bridge/README.md) (`8 MB` Flash + `2 MB` PSRAM, Matter over W5500 Ethernet + dedicated Zigbee 3.0 on `ESP32-H2`; see [`docs/architecture/SIMULTANEOUS-ZIGBEE-MATTER.md`](docs/architecture/SIMULTANEOUS-ZIGBEE-MATTER.md)). Live RJ45 DHCP test, over-the-air physical `EFR32_Zigbee` join, and `esp-matter` SDK compile remain pending next steps. Upstream `main` stays untouched at `espressif/esp-thread-br` (`14fee1d`).
 
 <a id="using"></a>
 
@@ -36,7 +36,7 @@ Using ESP32_Router
 1. **Main Board:** Espressif **ESP Thread Border Router / Zigbee Gateway V1.2** (`ESP32-S3-WROOM-1-M0N4R2` 4 MB Flash + 2 MB PSRAM host, or V1.3 8 MB `N8R2`, paired with on-board `ESP32-H2-MINI-1` IEEE 802.15.4 radio).
 2. **LAN Daughter Board:** Espressif **Sub-Ethernet V1.0** (`Wiznet W5500` on `SPI2` `20 MHz`, mounted squarely on `J4` with all 3 `J5 PMODE` DIP switches **OFF** for auto-negotiation).
 3. **Sensor Node:** [`EFR32_Zigbee`](https://github.com/exo-elec/EFR32_Zigbee) (`dev/B520`, Silicon Labs `EFR32MG26B520` + TI `IWR6843AOP` 60 GHz radar) over IEEE 802.15.4 Zigbee 3.0 (`EP1..EP6` + `0xFC00`), plus optional 3-wire `J4 UART0` HIL bench hookup.
-4. **Desktop Console & Flasher:** [`ESP32_HOST`](https://github.com/exo-elec/ESP32_HOST) (`dev/S3H2`, matching `x.y = 0.4` protocol parity — PySide6 GUI, standalone `Windows/ESP32_HOST.exe`, and zero-dep CLI).
+4. **Desktop Console & Flasher:** [`ESP32_HOST`](https://github.com/exo-elec/ESP32_HOST) (`dev/S3H2`, matching `x.y = 0.5` protocol parity — PySide6 GUI with zero-click USB2 auto-connect, standalone `Windows/ESP32_HOST.exe`, and zero-dep CLI).
 5. **Toolchain:** ESP-IDF `v5.5.5` / `v5.5.6` (`esp32s3,esp32h2`), plus Python 3 + GCC for `python3 tools/run_checks.py`.
 
 <a id="dual-esp"></a>
@@ -172,6 +172,10 @@ flowchart TB
 🌟 Highlight Features
 ------
 
+- **Apple-TV / Community Production Gateway Features (`v0.5.0`, `30_network/zb_mesh_registry.{h,c}`, `70_application/75_core/edge_rules.{h,c}`):**
+  - **16-Device Mesh Roster &amp; Repeater LQI Topology:** Live ZDO `Mgmt_Lqi_req` neighbor/repeater map (`mesh-scan`), continuous ZCL Basic Read RF RTT ping (`rf-ping`), 8-client WebSocket with 15 s RFC-6455 Ping/Pong LAN RTT + dead-socket eviction, `379 µs` ZCL→WS pipeline latency tracking, and zero-conf Bonjour mDNS discovery (`zigbee-gw.local`, `_zigbee-gw._tcp`).
+  - **Offline-Capable Local Edge Automation Rules:** Up to 8 deterministic rules evaluated directly on `ESP32-S3` in `< 50 µs` (`FALL_ALERT / BED_EXIT / OCCUPIED / VACANT / SLEEP_DEEP / WAKE_UP → Zigbee Smart Plug On/Off` in `< 20 ms`, per-rule cooldown, fail-closed on stale link — works even with Wi-Fi/internet offline).
+  - **Simultaneous Zigbee 3.0 + Matter 1.4/1.5 Bridge Architecture:** Official [`espressif/esp-matter/examples/bridge_apps/zigbee_bridge`](https://github.com/espressif/esp-matter/tree/main/examples/bridge_apps/zigbee_bridge) scaffold (`firmware/matter_zigbee_bridge/`, `8 MB` Flash + `2 MB` PSRAM) keeps `ESP32-H2` 100% dedicated to Zigbee while exposing bridged devices over W5500 Ethernet to Apple Home / Apple TV / Google Home ([`docs/architecture/SIMULTANEOUS-ZIGBEE-MATTER.md`](docs/architecture/SIMULTANEOUS-ZIGBEE-MATTER.md)).
 - **Full 2nd-Gen EXO Vendor Cluster `0xFC00` (mfg `0x1049`, EP1) &amp; Smart Plug Control (`v0.4.0`).** Byte-identical `00_common/zcl_exo_mfg.{h,c}` synced `9/9` with `EFR32_Zigbee` carries 4D posture, 2D `(target_x_cm, target_y_cm)` + `active_zone_type`, HRV (`RMSSD`/`SDNN`), `resp_pause_flag`, HVAC PMV band (`-3..+3`), up to 4 co-sleepers, `FLASH ZONE` CLI, `128 B` params OTA, and `IR_TX`/`IR_ACK`, plus real Zigbee 3.0 Smart Plug `On/Off (0x0006)` (`plug` CLI + USB2 TLV `0x1C`).
 - **Fail-Closed Medical/Safety Guards (`30_network/zcl_efr32.c`).** Empty room or `> 65 s` stale link strictly zeroes posture, `(tx, ty)`, HRV, and co-sleepers; signal quality `< 25%` withholds HR/RR/HRV/resp_pause while keeping IAS Zone fall alerts armed.
 - **Real-Time S3→H2 Board LEDs &amp; `SW4 BOOT2` Button (`exo_board_io.{h,c}` + `firmware/rcp_h2/`).** Drives `D10` Green &amp; `D11` Blue via populated `0 Ω` inter-chip bridges `R18/R19` with zero Spinel changes, plus runtime `SW4` short-press Permit Join (180 s) &amp; long-press (3 s) DTC clear.
@@ -236,7 +240,7 @@ python3 -m esp32_host --port COM12 led blink
 
 - **Core Architecture:** [`DESIGN.md`](DESIGN.md) · [`AGENTS.md`](AGENTS.md) · [`SOURCE.md`](SOURCE.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`TASK_LOG.md`](TASK_LOG.md) · [`docs/HANDOFF.md`](docs/HANDOFF.md)
 - **Hardware &amp; Pinmux:** [`docs/hardware/BSP-V1.2.md`](docs/hardware/BSP-V1.2.md) · [`docs/hardware/PINS.md`](docs/hardware/PINS.md) · [`docs/hardware/SCHEMATICS.md`](docs/hardware/SCHEMATICS.md)
-- **Protocol &amp; HIL Bench:** [`docs/architecture/SYSTEM-ARCHITECTURE.md`](docs/architecture/SYSTEM-ARCHITECTURE.md) · [`docs/architecture/EFR32-GATEWAY-PROTOCOL.md`](docs/architecture/EFR32-GATEWAY-PROTOCOL.md) · [`docs/architecture/EFR32-TEST-PLATFORM.md`](docs/architecture/EFR32-TEST-PLATFORM.md)
+- **Protocol &amp; HIL Bench:** [`docs/architecture/SYSTEM-ARCHITECTURE.md`](docs/architecture/SYSTEM-ARCHITECTURE.md) · [`docs/architecture/SIMULTANEOUS-ZIGBEE-MATTER.md`](docs/architecture/SIMULTANEOUS-ZIGBEE-MATTER.md) · [`docs/architecture/EFR32-GATEWAY-PROTOCOL.md`](docs/architecture/EFR32-GATEWAY-PROTOCOL.md) · [`docs/architecture/EFR32-TEST-PLATFORM.md`](docs/architecture/EFR32-TEST-PLATFORM.md)
 - **Companion Repos:** [`exo-elec/ESP32_HOST`](https://github.com/exo-elec/ESP32_HOST) (`dev/S3H2`) · [`exo-elec/EFR32_Zigbee`](https://github.com/exo-elec/EFR32_Zigbee) (`dev/B520`) · [`exo-elec/C2000_RADAR`](https://github.com/exo-elec/C2000_RADAR)
 
 <a id="bug-reports"></a>

@@ -1,16 +1,15 @@
 # Hardware Bring-Up & Dual-Chip Flashing Handoff (`ESP32_Router`, `dev/S3H2`)
 
-> **Current Verification Status (2026-12-13, `v0.4.0`):**
-> - **Verified on host (`python3 tools/run_checks.py`):** Official V1.2/V1.3 + Sub-Ethernet W5500 schematic audit, pinmux sync (`20` header + `20` `sdkconfig` pins), strict C89 & OSI 7-layer rules (`26` files / `30` includes), V1.2 4 MB & V1.3 8 MB partition budgets, **`9/9` byte-identical files** vs `EFR32_Zigbee` (`sync_proto`, `host_frame`, `zcl_exo_mfg` + 3 goldens), `ESP32_HOST x.y=0.4` lock, `EFR32_Flutter` `VitalsReading.fromJson()` contract, and **`28/28` mutants killed (`0` survivors)**.
+> **Current Verification Status (2026-12-13, `v0.5.0`):**
+> - **Verified on host (`python3 tools/run_checks.py`):** Official V1.2/V1.3 + Sub-Ethernet W5500 schematic audit, pinmux sync (`20` header + `20` `sdkconfig` pins), strict C89 & OSI 7-layer rules (`30` files / `33` includes), V1.2 4 MB & V1.3 8 MB partition budgets, **`9/9` byte-identical files** vs `EFR32_Zigbee`, `ESP32_HOST x.y=0.5` lock, `EFR32_Flutter` `VitalsReading.fromJson()` contract, and **`32/32` mutants killed (`0` survivors)**.
 > - **Verified with real ESP-IDF `v5.5.5` cross-compilation (`esp32h2` + `esp32s3`):**
 >   - `firmware/rcp_h2/build/esp_ot_rcp.bin` (`0x338c0` B, **80% free**, unified Zigbee+Thread RCP + `D10/D11` LED mirror — auto-packed via `CONFIG_RCP_SRC_DIR="${CMAKE_SOURCE_DIR}/../rcp_h2/build"`)
->   - `firmware/zigbee_gateway/build/exo_zigbee_gateway.bin` (`0x12b6b0` B, **53% free** of 2.5 MB slot; `rcp_fw.bin` at `0x2a1000`, `W5500` SPI2 `20 MHz`)
->   - `firmware/thread_br/build/exo_thread_br.bin` (`1,315,296` B, **58% free** of 3.0 MB slot; `web_storage.bin` at `0x310000`, `rcp_fw.bin` at `0x342000`)
-> - **Verified on physical V1.2 board over USB2 (`COM12`, 2026-12-13, `v0.4.0`):**
+>   - `firmware/zigbee_gateway/build/exo_zigbee_gateway.bin` (`0x12e2e0` B, **53% free** of 2.5 MB slot; `rcp_fw.bin` at `0x2a1000`, `W5500` SPI2 `20 MHz`)
+>   - `firmware/thread_br/build/exo_thread_br.bin` (`1,315,296` B, **58% free** of 3.0 MB slot)
+> - **Verified on physical V1.2 board over USB2 (`COM12`, 2026-12-13, `v0.5.0`):**
 >   - Probed `ESP32-S3 rev v0.2` (`MAC 7c:4f:ad:82:f4:90`, 8 MB Quad Flash + 2 MB Quad PSRAM; silicon serial `S3-7C4FAD82F490`).
->   - Flashed `exo_zigbee_gateway.bin` (`v0.4.0`) + `rcp_fw.bin` over **USB2 only** via sibling [ESP32_HOST](https://github.com/exo-elec/ESP32_HOST) without `--erase`; `AUTO_UPDATE_RCP` automatically reflashed `ESP32-H2` over `GPIO7/8/17/18` (`openthread-esp32/b774170f-b678a4f; esp32h2; 2026-12-13 11:36:42 UTC`, untruncated) and rebooted cleanly (`boot=#6`, `upgrades=2`, `reset=SW`).
->   - Verified live `D10` Green + `D11` Blue LED control (`led blink` / `led auto` → `ESP_OK`), W5500 `20 MHz` SPI2 + `ETH_EVENT` PHY reporting (`eth_phy=DOWN` when unplugged, `example_netif_eth` initialized), full 2nd-gen `0xFC00` `zcl-ext-sim` → `EFR32_Flutter` JSON (posture, 2D `(tx,ty)`, HRV, PMV, 2 co-sleepers), and multiplexed `host_frame` v1 (`0` CRC errors, `0` seq gaps).
-> - **Pending next bench test:** Plug RJ45 Ethernet cable (with all 3 `J5 PMODE` DIP switches OFF) to verify `eth_phy=UP speed=100Mbps duplex=full` + DHCP IPv4 + solid Blue `D11`, run `ws-test ws://<ip>:8765/vitals`, and join a physical `EFR32_Zigbee` (`dev/B520`) sensor board.
+>   - Flashed `exo_zigbee_gateway.bin` (`v0.5.0`) + `rcp_fw.bin` over **USB2 only** without `--erase` (`upgrades=3`, `boot=#7`); verified `ESP32-H2` (`2026-12-13 11:36:42 UTC`, untruncated), live `D10` Green + `D11` Blue LEDs, W5500 `20 MHz` SPI2 + `ETH_EVENT`, live Zigbee mesh roster (`IEEE 1051dbfffe672ac9`), `mesh-scan`, local edge rule firing on fall alert (`fire_count=1`), `e2e_zcl_to_ws_us=379 µs`, zero-conf mDNS `zigbee-gw.local` (`_zigbee-gw._tcp`), and **`0.34 s` zero-click `ESP32_HOST v0.5.0` auto-connect** (`0` CRC errors, `0` seq gaps).
+> - **Pending next bench steps:** Plug RJ45 cable for live DHCP + WS Ping/Pong RTT, join physical `EFR32_Zigbee` node, and optionally install `espressif/esp-matter` to build `firmware/matter_zigbee_bridge/` (simultaneous Matter-over-Ethernet Bridge + Zigbee 3.0 on 8 MB Flash).
 
 ---
 

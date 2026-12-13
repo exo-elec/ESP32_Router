@@ -71,3 +71,17 @@
   - `idf.py build`: `firmware/rcp_h2/build/esp_ot_rcp.bin` (`0x338c0` B, 80% free) packed into `exo_zigbee_gateway.bin` (`0x12b6b0` B, 53% free) + `rcp_fw.bin`.
   - Flashed `COM12` via `python3 -m esp32_host --port COM12 flash zigbee`: `AUTO_UPDATE_RCP` automatically updated `ESP32-H2` (`openthread-esp32/b774170f-b678a4f; esp32h2;  2026-12-13 11:36:42 UTC`, untruncated), incremented A/B NVS `upgrades=2` (`boot=#6`, `reset=SW`), verified `led blink` / `led auto` (`ESP_OK`), `net-status` W5500 PHY tracking, full `0xFC00` `zcl-ext-sim` → `vitals` JSON, and `0` CRC errors / `0` seq gaps.
   - Updated `README.md` across `ESP32_Router`, `ESP32_HOST`, and `EFR32_Zigbee` to FrogPilot style with Mermaid dual-ESP & software-separation diagrams.
+
+## 2026-12-13 — Production Gateway Upgrade: Mesh/Repeater LQI, RF/WS Latency, Zero-Conf mDNS, Local Edge Rules & Simultaneous Zigbee+Matter Bridge Blueprint (`v0.5.0`)
+
+- **Portable Strict-C89 OSI Core (Zero `exo` Prefix on New Modules):**
+  - `30_network/zb_mesh_registry.{h,c}`: 16-device Zigbee mesh roster, 24-link ZDO `Mgmt_Lqi_req` neighbor/repeater topology, 120 s stale offline sweep, continuous ZCL Basic Read RF RTT EMA/max tracker, WS Ping/Pong RTT, and `e2e_zcl_to_ws_us`.
+  - `70_application/75_core/edge_rules.{h,c}`: 8-rule deterministic local edge automation engine (rising/falling transitions on `FALL_ALERT / BED_EXIT / OCCUPIED / VACANT / SLEEP_DEEP / WAKE_UP`, per-rule cooldown anti-chatter, fail-closed stale suppression, `< 20 ms` local Smart Plug `0x0006` dispatch).
+- **Gateway Server, Zero-Conf mDNS & Simultaneous Zigbee+Matter Bridge (`firmware/`):**
+  - Upgraded `exo_ws_server.c` to `8` clients + LRU purge + 15 s RFC-6455 Ping/Pong LAN RTT keepalive + dead-socket eviction + REST `/api/v1/mesh`, `/api/v1/mesh/scan`, `/api/v1/rules`.
+  - Added Apple TV / Bonjour zero-conf mDNS (`zigbee-gw.local`, `_zigbee-gw._tcp` TXT metadata) and USB2 TLVs `0x1D/0x1E/0x20/0x21` + CLI `mesh`, `mesh-scan`, `rf-ping`, `rules`, `rule-add`, `rule-del`.
+  - Added simultaneous Zigbee 3.0 + Matter 1.4/1.5 Bridge scaffold [`firmware/matter_zigbee_bridge/`](firmware/matter_zigbee_bridge/README.md) & [`docs/architecture/SIMULTANEOUS-ZIGBEE-MATTER.md`](docs/architecture/SIMULTANEOUS-ZIGBEE-MATTER.md) rebased on official `espressif/esp-matter/examples/bridge_apps/zigbee_bridge` (8 MB Flash + 2 MB PSRAM).
+- **Verification & Live `COM12` Proof (`v0.5.0` flashed without erase):**
+  - `python3 tools/run_checks.py`: **ALL PASSED (`30` OSI files, `32/32` mutants killed, `ESP32_HOST x.y=0.5` matched)**.
+  - `idf.py build`: `exo_zigbee_gateway.bin` = `0x12e2e0` B (**53% free**).
+  - Live `COM12`: `fw=0.5.0`, `boot=#7`, `upgrades=3`, Coordinator IEEE `1051dbfffe672ac9` in mesh roster, live `mesh-scan` OK, live local rule #1 (`FALL_ALERT → 0x5678 PLUG_ON`) fired (`fire_count=1`), `e2e_zcl_to_ws_us=379 µs`, live `ESP32_HOST v0.5.0` zero-click Windows GUI auto-connect in **`0.34 s`** (`0` CRC errors / `0` seq gaps).

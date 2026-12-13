@@ -21,8 +21,10 @@
 #include "00_common/zcl_exo_mfg.h"
 #include "10_phy/bsp_s3h2_v12.h"
 #include "20_datalink/efr32_uart_mux.h"
+#include "30_network/zb_mesh_registry.h"
 #include "30_network/zcl_efr32.h"
 #include "60_presentation/ws_json_codec.h"
+#include "70_application/75_core/edge_rules.h"
 #include "70_application/75_core/efr32_test_harness.h"
 
 #define ESP_ZIGBEE_PRIMARY_CHANNEL_MASK     (1U << CONFIG_EXO_ZB_PRIMARY_CHANNEL)
@@ -101,9 +103,11 @@ typedef struct {
     SemaphoreHandle_t    lock;
     gw_persist_state_t   persist;
     zcl_efr32_state_t    zcl;
+    zb_mesh_registry_t   mesh;
     efr32_uart_mux_t     uart_mux;
     ws_codec_state_t     ws_codec;
     efr32_test_harness_t test_harness;
+    edge_rules_engine_t  rules;
     uint16_t             pan_id;
     uint16_t             last_efr32_short;
     uint8_t              channel;
@@ -133,3 +137,13 @@ size_t exo_gw_format_debug_json(char *out, size_t cap);
 esp_err_t exo_gw_send_plug_onoff(uint16_t short_addr, uint8_t dst_ep, uint8_t cmd);
 esp_err_t exo_gw_send_exo_zone_cli(uint16_t short_addr, const char *ascii_line);
 esp_err_t exo_gw_send_exo_ir_tx(uint16_t short_addr, const zcl_exo_ir_tx_t *ir);
+
+/* v0.5.0 Production Gateway: Mesh Topology, RF/WS Latency & Local Edge Rules (no exo prefix) */
+size_t    gw_mesh_format_json(char *out, size_t cap);
+esp_err_t gw_mesh_scan(uint16_t target_short);
+esp_err_t gw_mesh_rf_ping(uint16_t target_short, uint8_t dst_ep);
+void      gw_mesh_record_ws_rtt(uint16_t rtt_ms);
+size_t    gw_rules_format_json(char *out, size_t cap);
+uint8_t   gw_rule_add(uint8_t trigger, uint16_t target_short, uint8_t target_ep, uint8_t action, uint8_t cooldown_s);
+esp_err_t gw_rule_set_enabled(uint8_t rule_id, bool enabled);
+esp_err_t gw_rule_delete(uint8_t rule_id);

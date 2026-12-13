@@ -2,6 +2,20 @@
 
 All notable EXO-ELEC changes on branch `dev/S3H2` (forked from `espressif/esp-thread-br` `main` @ `14fee1d`) are documented here.
 
+## [0.5.0] - 2026-12-13
+
+### Added
+- **Multi-Device Zigbee Mesh Registry, Repeater/LQI Topology & Continuous Latency Telemetry (`30_network/zb_mesh_registry.{h,c}`, `zigbee_gateway.c`, `exo_ws_server.c`, `exo_uart_bench.c`):**
+  - Tracks up to 16 joined Zigbee devices (Coordinator, Routers/Repeaters, Radar nodes, Smart Plugs) and 24 ZDO neighbor LQI links (`ezb_zdo_nwk_mgmt_lqi_req`), automatic 120 s stale offline sweep, continuous ZCL Basic Read RF RTT ping (`avg`/`max` ms), and end-to-end `ZCL → WS` delivery latency (`e2e_zcl_to_ws_us`).
+  - Upgraded WebSocket server to `8` concurrent clients with LRU socket purge, 15 s RFC-6455 `PING`/`PONG` keepalive, live LAN WebSocket RTT measurement (`ws_rtt_last_ms` / `ws_rtt_avg_ms`), and unresponsive client eviction.
+  - Added zero-conf Apple TV / Bonjour mDNS discovery (`zigbee-gw.local`, `_zigbee-gw._tcp` TXT metadata with `fw`, `xy`, `ws`, `hw`, `serial` — no redundant `exo` prefix).
+  - Exposed `GET /api/v1/mesh`, `POST /api/v1/mesh/scan`, USB2 TLVs `0x1D (GET_MESH)` / `0x1E (MESH_SCAN)`, and CLI `mesh` / `mesh-scan` / `rf-ping`.
+- **Deterministic Local Edge Automation Engine (`70_application/75_core/edge_rules.{h,c}`):**
+  - Apple Home Hub-style offline-capable local rules (up to 8 rules, `< 50 µs` evaluation, rising/falling transition triggers `FALL_ALERT / BED_EXIT / OCCUPIED / VACANT / SLEEP_DEEP / WAKE_UP`, per-rule cooldown anti-chatter, fail-closed stale suppression, dispatching Zigbee Smart Plug `On/Off 0x0006` in `< 20 ms`).
+  - Exposed `GET/POST /api/v1/rules`, USB2 TLVs `0x20 (GET_RULES)` / `0x21 (SET_RULE)`, and CLI `rules` / `rule-add` / `rule-del`.
+- **Simultaneous Zigbee 3.0 + Matter 1.4/1.5 Bridge Blueprint & Project Scaffold (`firmware/matter_zigbee_bridge/`, `docs/architecture/SIMULTANEOUS-ZIGBEE-MATTER.md`):**
+  - Official `espressif/esp-matter` simultaneous Zigbee-on-H2 + Matter-Bridge-over-W5500-Ethernet project scaffold targeting 8 MB Flash (`partitions_8mb.csv`), exposing `EFR32_Zigbee` + Zigbee Smart Plugs natively to Apple Home / Apple TV / Google Home without 802.15.4 radio time-slicing degradation.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added
