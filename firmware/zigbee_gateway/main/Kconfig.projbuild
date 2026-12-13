@@ -1,0 +1,48 @@
+menu "EXO-ELEC EFR32 Zigbee Gateway & Test Platform (V1.2)"
+
+    choice ZB_GW_RCP_CHIP
+        prompt "Zigbee gateway RCP chip for auto update"
+        depends on AUTO_UPDATE_RCP
+        default ZB_GW_RCP_CHIP_ESP32H2
+        help
+            Select the 802.15.4 RCP chip connected to the ESP32-S3 host.
+
+        config ZB_GW_RCP_CHIP_ESP32H2
+            bool "ESP32-H2"
+            help
+                ESP32-H2-MINI-1 RCP on the ESP Thread BR / Zigbee GW V1.2 board.
+
+        config ZB_GW_RCP_CHIP_ESP32C6
+            bool "ESP32-C6"
+            help
+                ESP32-C6 RCP module.
+    endchoice
+
+    config EXO_ZB_PRIMARY_CHANNEL
+        int "Zigbee 3.0 primary channel (11..26)"
+        range 11 26
+        default 13
+        help
+            Primary 802.15.4 channel formed by the Coordinator (matches Espressif gateway default).
+
+    config EXO_ZB_SECONDARY_CHANNEL_MASK
+        hex "Zigbee 3.0 secondary channel mask"
+        default 0x07fff800
+        help
+            Fallback IEEE 802.15.4 channel mask (channels 11..26 = 0x07FFF800).
+
+    config EXO_WS_SERVER_PORT
+        int "WebSocket & REST API TCP port"
+        range 1 65535
+        default 8765
+        help
+            Port for ws://<ip>:<port>/vitals (EFR32_Flutter) and /api/v1/* REST endpoints.
+
+    config EXO_EFR32_BENCH_UART_ENABLE
+        bool "Enable wired J4 UART0 EFR32 HIL bench interface (GPIO43 TX / GPIO44 RX)"
+        default y
+        help
+            Enables the optional 460800 8N1 UART0 link on J4 pins 23/24 (free with W5500 mounted)
+            for concurrent sync_proto v2 (0xCA5E) and host_frame v1 (0xA55A) bench verification.
+
+endmenu

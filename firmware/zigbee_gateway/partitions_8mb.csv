@@ -1,0 +1,10 @@
+# Optional V1.3 8 MB Flash Partition Table (ESP32-S3-WROOM-1-N8R2, dual OTA)
+# Total allocated: 4,776 KiB / 8,192 KiB
+# Name,     Type, SubType, Offset, Size, Flags
+nvs,        data, nvs,      , 0x6000,
+otadata,    data, ota,      , 0x2000,
+phy_init,   data, phy,      , 0x1000,
+ota_0,      app,  ota_0,    , 2M,
+ota_1,      app,  ota_1,    , 2M,
+zb_fct,     data, fat,      , 4K,
+rcp_fw,     data, spiffs,   , 640K,

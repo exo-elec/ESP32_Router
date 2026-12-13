@@ -1,0 +1,8 @@
+# V1.2 Default 4 MB Flash Partition Table (ESP32-S3-WROOM-1-M0N4R2)
+# Verbatim layout from espressif/esp-thread-br partitions_4mb.csv (3,940 KiB / 4,096 KiB)
+# Name,     Type, SubType, Offset, Size, Flags
+nvs,        data, nvs,      , 0x6000,
+phy_init,   data, phy,      , 0x1000,
+factory,    app,  factory,  , 3M,
+web_storage,data, spiffs,   , 200K,
+rcp_fw,     data, spiffs,   , 640K,

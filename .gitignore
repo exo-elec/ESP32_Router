@@ -65,3 +65,19 @@ managed_components
 
 # Docs build output
 docs/_build
+
+# EXO-ELEC dev/S3H2 additions
+firmware/**/build
+firmware/**/sdkconfig
+firmware/**/sdkconfig.old
+firmware/**/managed_components
+firmware/**/dependencies.lock
+docs/hardware/reference/*.pdf
+docs/hardware/reference/*.zip
+__pycache__/
+*.key
+*.pem
+!firmware/thread_br/server_certs/ca_cert.pem
+*.bin
+*.elf
+*.map

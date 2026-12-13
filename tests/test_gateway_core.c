@@ -1,0 +1,743 @@
+/*==================================================================================================
+ * Project      : ESP32_Router (dev/S3H2)
+ * File         : tests/test_gateway_core.c
+ *
+ * Brief description:
+ * Strict-C89 host test suite covering all OSI layers (00_common..70_application/75_core),
+ * cross-repo golden verification against EFR32_Zigbee (sync_proto_golden.json &
+ * host_frame_golden.json), EFR32_Flutter WebSocket JSON contract, and 7-gate HIL test harness.
+ *
+ * Copyright (c) 2026 EXO-ELEC contributors
+ * SPDX-License-Identifier: MIT
+ ==================================================================================================*/
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "00_common/board_pins.h"
+#include "00_common/fw_version.h"
+#include "00_common/host_frame.h"
+#include "00_common/sync_proto.h"
+#include "10_phy/bsp_s3h2_v12.h"
+#include "20_datalink/efr32_uart_mux.h"
+#include "30_network/zcl_efr32.h"
+#include "60_presentation/ws_json_codec.h"
+#include "70_application/75_core/efr32_test_harness.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        return 1; \
+    } \
+} while (0)
+
+static void wr_f32_le(uint8_t out[4], float f)
+{
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    out[0] = (uint8_t)(bits & 0xFFu);
+    out[1] = (uint8_t)((bits >> 8u) & 0xFFu);
+    out[2] = (uint8_t)((bits >> 16u) & 0xFFu);
+    out[3] = (uint8_t)((bits >> 24u) & 0xFFu);
+}
+
+static void wr_u16_le(uint8_t out[2], uint16_t v)
+{
+    out[0] = (uint8_t)(v & 0xFFu);
+    out[1] = (uint8_t)((v >> 8u) & 0xFFu);
+}
+
+static int hex_nibble(char c)
+{
+    if ((c >= '0') && (c <= '9')) {
+        return (int)(c - '0');
+    }
+    if ((c >= 'a') && (c <= 'f')) {
+        return (int)(10 + (c - 'a'));
+    }
+    if ((c >= 'A') && (c <= 'F')) {
+        return (int)(10 + (c - 'A'));
+    }
+    return -1;
+}
+
+static int hex_to_bytes(const char *hex, uint8_t *out, size_t cap, size_t *out_len)
+{
+    size_t slen;
+    size_t i;
+
+    slen = strlen(hex);
+    if (((slen & 1u) != 0u) || ((slen / 2u) > cap)) {
+        return -1;
+    }
+    for (i = 0u; i < (slen / 2u); i++) {
+        int hi;
+        int lo;
+        hi = hex_nibble(hex[i * 2u]);
+        lo = hex_nibble(hex[(i * 2u) + 1u]);
+        if ((hi < 0) || (lo < 0)) {
+            return -1;
+        }
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    *out_len = slen / 2u;
+    return 0;
+}
+
+static char *read_file_text(const char *path, size_t *out_len)
+{
+    FILE *fp;
+    long sz;
+    char *buf;
+
+    fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return NULL;
+    }
+    if (fseek(fp, 0L, SEEK_END) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    sz = ftell(fp);
+    if ((sz <= 0L) || (fseek(fp, 0L, SEEK_SET) != 0)) {
+        fclose(fp);
+        return NULL;
+    }
+    buf = (char *)malloc((size_t)sz + 1u);
+    if (buf == NULL) {
+        fclose(fp);
+        return NULL;
+    }
+    if (fread(buf, 1u, (size_t)sz, fp) != (size_t)sz) {
+        free(buf);
+        fclose(fp);
+        return NULL;
+    }
+    buf[sz] = '\0';
+    fclose(fp);
+    if (out_len != NULL) {
+        *out_len = (size_t)sz;
+    }
+    return buf;
+}
+
+static int find_json_hex_field(const char *json, const char *key, char *out, size_t cap)
+{
+    char pat[64];
+    const char *p;
+    size_t n;
+
+    if (strlen(key) + 4u >= sizeof(pat)) {
+        return 0;
+    }
+    pat[0] = '"';
+    strcpy(&pat[1], key);
+    strcat(pat, "\"");
+    p = strstr(json, pat);
+    if (p == NULL) {
+        return 0;
+    }
+    p += strlen(pat);
+    while ((*p == ' ') || (*p == '\t') || (*p == ':') || (*p == '\r') || (*p == '\n')) {
+        p++;
+    }
+    if (*p != '"') {
+        return 0;
+    }
+    p++;
+    n = 0u;
+    while ((*p != '\0') && (*p != '"')) {
+        if (n + 1u >= cap) {
+            return 0;
+        }
+        out[n++] = *p++;
+    }
+    out[n] = '\0';
+    return (*p == '"') ? 1 : 0;
+}
+
+static int test_bsp_v12(void)
+{
+    bsp_s3h2_board_desc_t bsp;
+    bsp_s3h2_board_desc_t bad;
+
+    bsp_s3h2_v12_get_desc(&bsp);
+    CHECK(bsp.hw_rev_major == 1u);
+    CHECK(bsp.hw_rev_minor == 2u);
+    CHECK(bsp.flash_mib == 4u);
+    CHECK(bsp.psram_mib == 2u);
+    CHECK(bsp.eth_sclk_pin == 21u);
+    CHECK(bsp.eth_mosi_pin == 45u);
+    CHECK(bsp.eth_miso_pin == 38u);
+    CHECK(bsp.eth_cs_pin == 41u);
+    CHECK(bsp.eth_int_pin == 39u);
+    CHECK(bsp.eth_rst_pin == 40u);
+    CHECK(bsp.rcp_uart_rx_pin == 17u);
+    CHECK(bsp.rcp_uart_tx_pin == 18u);
+    CHECK(bsp.rcp_reset_pin == 7u);
+    CHECK(bsp.rcp_boot_pin == 8u);
+    CHECK(bsp_s3h2_v12_validate(&bsp) == BSP_VALID_OK);
+
+    /* Collision check (duplicate pin + out-of-range GPIO > 48) */
+    bad = bsp;
+    bad.efr32_uart_tx_pin = bsp.eth_cs_pin;
+    CHECK((bsp_s3h2_v12_validate(&bad) & BSP_ERR_GPIO_COLLISION) != 0u);
+    bad = bsp;
+    bad.efr32_nrst_pin = 49u;
+    CHECK((bsp_s3h2_v12_validate(&bad) & BSP_ERR_GPIO_COLLISION) != 0u);
+
+    /* Strapping conflict check */
+    bad = bsp;
+    bad.efr32_nrst_pin = 46u;
+    CHECK((bsp_s3h2_v12_validate(&bad) & BSP_ERR_STRAPPING_CONFLICT) != 0u);
+
+    /* Octal PSRAM avoidance check */
+    bad = bsp;
+    bad.efr32_nrst_pin = 35u;
+    CHECK((bsp_s3h2_v12_validate(&bad) & BSP_ERR_OCTAL_PSRAM_PIN) != 0u);
+
+    /* Invalid flash size check */
+    bad = bsp;
+    bad.flash_mib = 2u;
+    CHECK((bsp_s3h2_v12_validate(&bad) & BSP_ERR_INVALID_FLASH_SIZE) != 0u);
+
+    /* Same UART port conflict check */
+    bad = bsp;
+    bad.efr32_uart_port = bsp.rcp_uart_port;
+    CHECK((bsp_s3h2_v12_validate(&bad) & BSP_ERR_INVALID_BAUD) != 0u);
+
+    return 0;
+}
+
+static int test_uart_mux(void)
+{
+    efr32_uart_mux_t mux;
+    efr32_uart_mux_rx_t rx;
+    uint8_t wire[128];
+    size_t wire_len;
+    size_t i;
+    uint8_t got_sync;
+    uint8_t got_hf;
+    efr32_vitals_payload_t v;
+    efr32_vitals_payload_t v_out;
+    uint8_t sync_wire[EFR32_SYNC_FRAME_BYTES];
+    uint8_t rep_payload[16];
+    uint16_t rep_len;
+    uint8_t hf_wire[64];
+    size_t hf_len;
+    static const uint8_t k_echo[2] = {'O', 'K'};
+
+    efr32_uart_mux_init(&mux);
+
+    /* Build PING & GET_VERSION requests */
+    CHECK(efr32_uart_mux_build_ping(&mux, k_echo, 2u, wire, sizeof(wire), &wire_len) == 0);
+    CHECK(wire_len == (HOST_FRAME_OVERHEAD_BYTES + 4u));
+    CHECK(efr32_uart_mux_build_get_version(&mux, wire, sizeof(wire), &wire_len) == 0);
+    CHECK(wire_len == (HOST_FRAME_OVERHEAD_BYTES + 2u));
+
+    /* Feed sync_proto v2 VITALS frame */
+    memset(&v, 0, sizeof(v));
+    v.hr_bpm_x10 = 645u;
+    v.rr_rpm_x10 = 140u;
+    v.signal_quality = 90u;
+    v.flags = (uint8_t)(EFR32_VITALS_FLAG_OCCUPIED | EFR32_VITALS_FLAG_HR_VALID | EFR32_VITALS_FLAG_RR_VALID);
+    v.vital_state = VITAL_STATE_LIGHT;
+    v.state_confidence = 86u;
+    v.branch_id = 2u;
+    v.timestamp_ms = 5000UL;
+    CHECK(efr32_sync_pack_vitals(sync_wire, 3u, &v) == 0);
+
+    got_sync = 0u;
+    for (i = 0u; i < EFR32_SYNC_FRAME_BYTES; i++) {
+        uint8_t evt;
+        evt = efr32_uart_mux_feed_byte(&mux, sync_wire[i], 5000UL, &rx);
+        if ((evt & EFR32_MUX_EVT_SYNC_FRAME) != 0u) {
+            got_sync = 1u;
+            CHECK(efr32_sync_unpack_vitals(&rx.sync_frame, &v_out) == 0);
+            CHECK(v_out.hr_bpm_x10 == 645u);
+            CHECK(v_out.vital_state == VITAL_STATE_LIGHT);
+        }
+    }
+    CHECK(got_sync == 1u);
+    CHECK(mux.sync_frames_ok == 1UL);
+
+    /* Feed host_frame v1 Stream 4 PING reply + GET_VERSION reply */
+    CHECK(host_ctrl_encode_reply(rep_payload, sizeof(rep_payload), HOST_CTRL_CMD_PING, 1u,
+                                 HOST_CTRL_STATUS_OK, k_echo, 2u, &rep_len) == 0);
+    CHECK(host_frame_encode(hf_wire, sizeof(hf_wire), HOST_STREAM_CONTROL, 1u,
+                            rep_payload, rep_len, &hf_len) == 0);
+    got_hf = 0u;
+    for (i = 0u; i < hf_len; i++) {
+        uint8_t evt;
+        evt = efr32_uart_mux_feed_byte(&mux, hf_wire[i], 5010UL, &rx);
+        if ((evt & EFR32_MUX_EVT_HOST_FRAME) != 0u) {
+            got_hf = 1u;
+        }
+    }
+    CHECK(got_hf == 1u);
+    CHECK(mux.ping_replies_ok == 1UL);
+
+    CHECK(host_ctrl_encode_reply(rep_payload, sizeof(rep_payload), HOST_CTRL_CMD_GET_VERSION, 2u,
+                                 HOST_CTRL_STATUS_OK, NULL, 0u, &rep_len) == 0);
+    CHECK(host_frame_encode(hf_wire, sizeof(hf_wire), HOST_STREAM_CONTROL, 2u,
+                            rep_payload, rep_len, &hf_len) == 0);
+    for (i = 0u; i < hf_len; i++) {
+        (void)efr32_uart_mux_feed_byte(&mux, hf_wire[i], 5020UL, &rx);
+    }
+    CHECK(mux.version_replies_ok == 1UL);
+    CHECK(mux.hf_decoder.crc_errors == 0UL);
+    CHECK(mux.hf_decoder.seq_gaps_total == 0UL);
+
+    /* Non-OK control reply MUST NOT increment ping_replies_ok */
+    CHECK(host_ctrl_encode_reply(rep_payload, sizeof(rep_payload), HOST_CTRL_CMD_PING, 3u,
+                                 HOST_CTRL_STATUS_DENIED, NULL, 0u, &rep_len) == 0);
+    CHECK(host_frame_encode(hf_wire, sizeof(hf_wire), HOST_STREAM_CONTROL, 3u,
+                            rep_payload, rep_len, &hf_len) == 0);
+    for (i = 0u; i < hf_len; i++) {
+        (void)efr32_uart_mux_feed_byte(&mux, hf_wire[i], 5030UL, &rx);
+    }
+    CHECK(mux.ping_replies_ok == 1UL);
+
+    /* Partial host_frame idle timeout recovery */
+    (void)efr32_uart_mux_feed_byte(&mux, HOST_FRAME_SYNC0, 6000UL, &rx);
+    (void)efr32_uart_mux_feed_byte(&mux, HOST_FRAME_SYNC1, 6001UL, &rx);
+    CHECK(efr32_uart_mux_tick(&mux, 6200UL) == 0u);
+    CHECK(efr32_uart_mux_tick(&mux, 6600UL) == 1u);
+
+    return 0;
+}
+
+static int test_zcl_and_fail_closed(void)
+{
+    zcl_efr32_state_t st;
+    zcl_efr32_snapshot_t snap;
+    uint8_t b1[1];
+    uint8_t b2[2];
+    uint8_t b4[4];
+    uint8_t sync_out[EFR32_SYNC_FRAME_BYTES];
+    efr32_sync_frame_t f;
+    efr32_vitals_payload_t v;
+
+    zcl_efr32_init(&st);
+
+    /* Initial state must be fail-closed stale/unknown */
+    zcl_efr32_snapshot(&st, &snap);
+    CHECK(snap.occupied == 0u);
+    CHECK(snap.vital_state == VITAL_STATE_UNKNOWN);
+    CHECK(snap.link_stale == 1u);
+
+    /* Populate all 6 EFR32 ZCL endpoints (EP1..EP6) */
+    b1[0] = 1u;
+    CHECK(zcl_efr32_on_report_attr(&st, 0x1234u, ZCL_EFR32_EP_OCCUPANCY_HR,
+                                   ZCL_EFR32_CLUSTER_OCCUPANCY, ZCL_EFR32_ATTR_OCCUPANCY,
+                                   b1, 1u, 240u, -45, 10000UL) == 1);
+    wr_f32_le(b4, 64.5f);
+    CHECK(zcl_efr32_on_report_attr(&st, 0x1234u, ZCL_EFR32_EP_OCCUPANCY_HR,
+                                   ZCL_EFR32_CLUSTER_ANALOG_IN, ZCL_EFR32_ATTR_PRESENT_VALUE,
+                                   b4, 4u, 240u, -45, 10010UL) == 1);
+    wr_f32_le(b4, 14.0f);
+    CHECK(zcl_efr32_on_report_attr(&st, 0x1234u, ZCL_EFR32_EP_RESPIRATION,
+                                   ZCL_EFR32_CLUSTER_ANALOG_IN, ZCL_EFR32_ATTR_PRESENT_VALUE,
+                                   b4, 4u, 240u, -45, 10020UL) == 1);
+    wr_f32_le(b4, 90.0f);
+    CHECK(zcl_efr32_on_report_attr(&st, 0x1234u, ZCL_EFR32_EP_SIGNAL_QUALITY,
+                                   ZCL_EFR32_CLUSTER_ANALOG_IN, ZCL_EFR32_ATTR_PRESENT_VALUE,
+                                   b4, 4u, 240u, -45, 10030UL) == 1);
+    wr_u16_le(b2, (uint16_t)VITAL_STATE_LIGHT);
+    CHECK(zcl_efr32_on_report_attr(&st, 0x1234u, ZCL_EFR32_EP_SLEEP_STATE,
+                                   ZCL_EFR32_CLUSTER_MULTISTATE, ZCL_EFR32_ATTR_PRESENT_VALUE,
+                                   b2, 2u, 240u, -45, 10040UL) == 1);
+    CHECK(zcl_efr32_on_ias_zone_notif(&st, 0x1234u, ZCL_EFR32_EP_SAFETY_IAS,
+                                      ZCL_EFR32_IAS_ALARM1_FALL, 240u, -45, 10050UL) == 1);
+    wr_u16_le(b2, (uint16_t)ZCL_EFR32_AWAKE_RESTING);
+    CHECK(zcl_efr32_on_report_attr(&st, 0x1234u, ZCL_EFR32_EP_AWAKE_STAGE,
+                                   ZCL_EFR32_CLUSTER_MULTISTATE, ZCL_EFR32_ATTR_PRESENT_VALUE,
+                                   b2, 2u, 240u, -45, 10060UL) == 1);
+
+    CHECK(st.ep_seen_mask == ZCL_EFR32_EP_ALL_MASK);
+    CHECK(st.decode_errors == 0UL);
+
+    zcl_efr32_snapshot(&st, &snap);
+    CHECK(snap.occupied == 1u);
+    CHECK(snap.hr_bpm_x10 == 645u);
+    CHECK(snap.rr_rpm_x10 == 140u);
+    CHECK(snap.signal_quality == 90u);
+    CHECK(snap.vital_state == VITAL_STATE_LIGHT);
+    CHECK(snap.fall_alert == 1u);
+    CHECK(snap.awake_member == ZCL_EFR32_AWAKE_NONE); /* asleep => awake_member None */
+    CHECK(snap.link_stale == 0u);
+
+    /* Pack snapshot back into 32 B sync_proto v2 frame and round-trip decode */
+    CHECK(zcl_efr32_pack_sync_frame(&snap, 5u, sync_out) == 0);
+    CHECK(efr32_sync_decode_raw(sync_out, &f) == 0);
+    CHECK(efr32_sync_unpack_vitals(&f, &v) == 0);
+    CHECK(v.hr_bpm_x10 == 645u);
+    CHECK((v.flags & EFR32_VITALS_FLAG_FALL_ALERT) != 0u);
+
+    /* Safety rule 1: signal_quality < 25% MUST coerce vital_state to UNKNOWN and confidence to 0 */
+    wr_f32_le(b4, 24.0f);
+    CHECK(zcl_efr32_on_report_attr(&st, 0x1234u, ZCL_EFR32_EP_SIGNAL_QUALITY,
+                                   ZCL_EFR32_CLUSTER_ANALOG_IN, ZCL_EFR32_ATTR_PRESENT_VALUE,
+                                   b4, 4u, 240u, -45, 10100UL) == 1);
+    zcl_efr32_snapshot(&st, &snap);
+    CHECK(snap.vital_state == VITAL_STATE_UNKNOWN);
+    CHECK(snap.state_confidence == 0u);
+
+    /* Safety rule 2: NaN float rejected and increments decode_errors */
+    b4[0] = 0x00u; b4[1] = 0x00u; b4[2] = 0xC0u; b4[3] = 0x7Fu;
+    CHECK(zcl_efr32_on_report_attr(&st, 0x1234u, ZCL_EFR32_EP_OCCUPANCY_HR,
+                                   ZCL_EFR32_CLUSTER_ANALOG_IN, ZCL_EFR32_ATTR_PRESENT_VALUE,
+                                   b4, 4u, 240u, -45, 10110UL) == 0);
+    CHECK(st.decode_errors == 1UL);
+
+    /* Safety rule 3: unoccupied zeroes HR/RR/fall_alert and sets awake_member = Away */
+    wr_f32_le(b4, 90.0f);
+    (void)zcl_efr32_on_report_attr(&st, 0x1234u, ZCL_EFR32_EP_SIGNAL_QUALITY,
+                                   ZCL_EFR32_CLUSTER_ANALOG_IN, ZCL_EFR32_ATTR_PRESENT_VALUE,
+                                   b4, 4u, 240u, -45, 10120UL);
+    b1[0] = 0u;
+    (void)zcl_efr32_on_report_attr(&st, 0x1234u, ZCL_EFR32_EP_OCCUPANCY_HR,
+                                   ZCL_EFR32_CLUSTER_OCCUPANCY, ZCL_EFR32_ATTR_OCCUPANCY,
+                                   b1, 1u, 240u, -45, 10130UL);
+    zcl_efr32_snapshot(&st, &snap);
+    CHECK(snap.occupied == 0u);
+    CHECK(snap.hr_bpm_x10 == 0u);
+    CHECK(snap.rr_rpm_x10 == 0u);
+    CHECK(snap.fall_alert == 0u);
+    CHECK(snap.vital_state == VITAL_STATE_UNKNOWN);
+    CHECK(snap.awake_member == ZCL_EFR32_AWAKE_AWAY);
+
+    /* Safety rule 4: 65 s stale timeout clears occupancy & raises radar_trouble */
+    b1[0] = 1u;
+    (void)zcl_efr32_on_report_attr(&st, 0x1234u, ZCL_EFR32_EP_OCCUPANCY_HR,
+                                   ZCL_EFR32_CLUSTER_OCCUPANCY, ZCL_EFR32_ATTR_OCCUPANCY,
+                                   b1, 1u, 240u, -45, 20000UL);
+    CHECK(zcl_efr32_tick(&st, 84999UL) == 0u);
+    CHECK(zcl_efr32_tick(&st, 85000UL) == 1u);
+    zcl_efr32_snapshot(&st, &snap);
+    CHECK(snap.link_stale == 1u);
+    CHECK(snap.occupied == 0u);
+    CHECK(snap.fall_alert == 0u);
+    CHECK(snap.radar_trouble == 1u);
+
+    return 0;
+}
+
+static int test_ws_json_and_hil_harness(void)
+{
+    zcl_efr32_state_t zcl;
+    zcl_efr32_snapshot_t snap;
+    efr32_uart_mux_t mux;
+    efr32_uart_mux_rx_t rx;
+    ws_codec_state_t ws;
+    efr32_test_harness_t th;
+    efr32_test_verdict_t verdict;
+    char buf[768];
+    size_t n;
+    uint8_t b1[1];
+    uint8_t b2[2];
+    uint8_t b4[4];
+    uint8_t rep[16];
+    uint16_t rep_len;
+    uint8_t hf[64];
+    size_t hf_len;
+    size_t i;
+
+    const char *push_ok = "{\"cmd\":\"flash_zone.push\",\"room_id\":\"master_bed\",\"seq\":7,"
+                          "\"preset_id\":1,\"width_cm\":420,\"depth_cm\":510,"
+                          "\"zones\":[{\"zone_id\":1,\"zone_type\":1},{\"zone_id\":2,\"zone_type\":3}]}";
+    const char *push_bad = "{\"cmd\":\"flash_zone.push\",\"room_id\":\"\",\"seq\":8,\"zones\":[]}";
+    const char *push_13 = "{\"cmd\":\"flash_zone.push\",\"room_id\":\"r1\",\"seq\":9,\"zones\":"
+                          "[{},{},{},{},{},{},{},{},{},{},{},{},{}]}";
+    const char *pull_ok = "{\"cmd\":\"flash_zone.pull\",\"room_id\":\"master_bed\"}";
+    const char *ir_cmd = "{\"cmd\":\"ir.ac_temp\",\"device_id\":\"ac_1\"}";
+    const char *plug_cmd = "{\"cmd\":\"plug.toggle\",\"device_id\":\"plug_1\"}";
+
+    zcl_efr32_init(&zcl);
+    efr32_uart_mux_init(&mux);
+    ws_codec_init(&ws);
+    efr32_test_harness_start(&th, EFR32_TEST_MODE_FULL_HIL, 1u, 1000UL);
+
+    /* Control command tests */
+    n = ws_codec_handle_client_json(&ws, push_ok, strlen(push_ok), buf, sizeof(buf));
+    CHECK(n > 0u);
+    CHECK(strstr(buf, "\"type\":\"flash_zone.ack\"") != NULL);
+    CHECK(strstr(buf, "\"ok\":true") != NULL);
+    CHECK(strstr(buf, "\"zone_count\":2") != NULL);
+
+    n = ws_codec_handle_client_json(&ws, push_bad, strlen(push_bad), buf, sizeof(buf));
+    CHECK(n > 0u);
+    CHECK(strstr(buf, "\"ok\":false") != NULL);
+
+    n = ws_codec_handle_client_json(&ws, push_13, strlen(push_13), buf, sizeof(buf));
+    CHECK(n > 0u);
+    CHECK(strstr(buf, "\"ok\":false") != NULL);
+
+    n = ws_codec_handle_client_json(&ws, pull_ok, strlen(pull_ok), buf, sizeof(buf));
+    CHECK(n > 0u);
+    CHECK(strstr(buf, "\"type\":\"flash_zone.state\"") != NULL);
+    CHECK(strstr(buf, "\"width_cm\":420") != NULL);
+    CHECK(strstr(buf, "\"zone_count\":2") != NULL);
+
+    n = ws_codec_handle_client_json(&ws, ir_cmd, strlen(ir_cmd), buf, sizeof(buf));
+    CHECK(n > 0u);
+    CHECK(strstr(buf, "\"type\":\"hub_cmd.ack\"") != NULL);
+    CHECK(strstr(buf, "\"device_id\":\"ac_1\"") != NULL);
+
+    n = ws_codec_handle_client_json(&ws, plug_cmd, strlen(plug_cmd), buf, sizeof(buf));
+    CHECK(n > 0u);
+    CHECK(strstr(buf, "\"cmd\":\"plug.toggle\"") != NULL);
+
+    /* Simulate full 7-gate HIL pass */
+    efr32_test_harness_on_permit_join(&th, 1000UL);
+    efr32_test_harness_on_device_join(&th, 0x3344u, 4200UL);
+    efr32_test_harness_on_ias_enrolled(&th);
+    efr32_test_harness_arm_ias_trigger(&th, 5000UL);
+
+    b1[0] = 1u;
+    (void)zcl_efr32_on_report_attr(&zcl, 0x3344u, 1u, ZCL_EFR32_CLUSTER_OCCUPANCY, 0x0000u, b1, 1u, 220u, -48, 5100UL);
+    wr_f32_le(b4, 62.3f);
+    (void)zcl_efr32_on_report_attr(&zcl, 0x3344u, 1u, ZCL_EFR32_CLUSTER_ANALOG_IN, 0x0055u, b4, 4u, 220u, -48, 5110UL);
+    wr_f32_le(b4, 13.5f);
+    (void)zcl_efr32_on_report_attr(&zcl, 0x3344u, 2u, ZCL_EFR32_CLUSTER_ANALOG_IN, 0x0055u, b4, 4u, 215u, -50, 5120UL);
+    wr_f32_le(b4, 92.0f);
+    (void)zcl_efr32_on_report_attr(&zcl, 0x3344u, 3u, ZCL_EFR32_CLUSTER_ANALOG_IN, 0x0055u, b4, 4u, 215u, -50, 5130UL);
+    wr_u16_le(b2, VITAL_STATE_DEEP);
+    (void)zcl_efr32_on_report_attr(&zcl, 0x3344u, 4u, ZCL_EFR32_CLUSTER_MULTISTATE, 0x0055u, b2, 2u, 210u, -52, 5140UL);
+    (void)zcl_efr32_on_ias_zone_notif(&zcl, 0x3344u, 5u, ZCL_EFR32_IAS_ALARM1_FALL, 210u, -52, 5400UL);
+    efr32_test_harness_on_ias_notif(&th, 5400UL);
+    wr_u16_le(b2, ZCL_EFR32_AWAKE_NONE);
+    (void)zcl_efr32_on_report_attr(&zcl, 0x3344u, 6u, ZCL_EFR32_CLUSTER_MULTISTATE, 0x0055u, b2, 2u, 210u, -52, 5410UL);
+    efr32_test_harness_on_rf_sample(&th, 210u, -52);
+
+    CHECK(host_ctrl_encode_reply(rep, sizeof(rep), HOST_CTRL_CMD_PING, 1u, HOST_CTRL_STATUS_OK, NULL, 0u, &rep_len) == 0);
+    CHECK(host_frame_encode(hf, sizeof(hf), HOST_STREAM_CONTROL, 1u, rep, rep_len, &hf_len) == 0);
+    for (i = 0u; i < hf_len; i++) {
+        (void)efr32_uart_mux_feed_byte(&mux, hf[i], 5500UL, &rx);
+    }
+    CHECK(host_ctrl_encode_reply(rep, sizeof(rep), HOST_CTRL_CMD_GET_VERSION, 2u, HOST_CTRL_STATUS_OK, NULL, 0u, &rep_len) == 0);
+    CHECK(host_frame_encode(hf, sizeof(hf), HOST_STREAM_CONTROL, 2u, rep, rep_len, &hf_len) == 0);
+    for (i = 0u; i < hf_len; i++) {
+        (void)efr32_uart_mux_feed_byte(&mux, hf[i], 5510UL, &rx);
+    }
+
+    zcl_efr32_snapshot(&zcl, &snap);
+    n = ws_codec_format_vitals_json(&ws, &snap, buf, sizeof(buf));
+    CHECK(n > 0u);
+    CHECK(strstr(buf, "\"vital_state\":\"DEEP\"") != NULL);
+    CHECK(strstr(buf, "\"heart_rate_bpm\":62.3") != NULL);
+    CHECK(strstr(buf, "\"fall_alert\":true") != NULL);
+
+    efr32_test_harness_evaluate(&th, &zcl, &mux, &ws, &verdict);
+    CHECK(verdict.overall_pass == 1u);
+    CHECK((verdict.passed_mask & EFR32_GATE_ZB_JOIN) != 0u);
+    CHECK((verdict.passed_mask & EFR32_GATE_ZCL_COVERAGE) != 0u);
+    CHECK((verdict.passed_mask & EFR32_GATE_IAS_SAFETY) != 0u);
+    CHECK((verdict.passed_mask & EFR32_GATE_RF_MARGIN) != 0u);
+    CHECK((verdict.passed_mask & EFR32_GATE_UART_PARITY) != 0u);
+    CHECK((verdict.passed_mask & EFR32_GATE_WS_DELIVERY) != 0u);
+
+    /* Slow IAS alert (> 2500 ms) must fail G4 */
+    efr32_test_harness_arm_ias_trigger(&th, 10000UL);
+    efr32_test_harness_on_ias_notif(&th, 13000UL);
+    efr32_test_harness_evaluate(&th, &zcl, &mux, &ws, &verdict);
+    CHECK((verdict.passed_mask & EFR32_GATE_IAS_SAFETY) == 0u);
+    CHECK(verdict.overall_pass == 0u);
+
+    /* Poor RF RSSI (< -80 dBm) must fail G5 */
+    efr32_test_harness_on_rf_sample(&th, 210u, -88);
+    efr32_test_harness_evaluate(&th, &zcl, &mux, &ws, &verdict);
+    CHECK((verdict.passed_mask & EFR32_GATE_RF_MARGIN) == 0u);
+
+    return 0;
+}
+
+static int verify_sync_golden(const char *path)
+{
+    char *txt;
+    char hex[128];
+    uint8_t raw[EFR32_SYNC_FRAME_BYTES];
+    size_t len;
+    efr32_sync_frame_t f;
+    efr32_vitals_payload_t v;
+    efr32_zigbee_status_t st;
+
+    txt = read_file_text(path, NULL);
+    CHECK(txt != NULL);
+
+    CHECK(find_json_hex_field(txt, "vitals_frame_hex", hex, sizeof(hex)) == 1);
+    CHECK(hex_to_bytes(hex, raw, sizeof(raw), &len) == 0);
+    CHECK(len == EFR32_SYNC_FRAME_BYTES);
+    CHECK(efr32_sync_decode_raw(raw, &f) == 0);
+    CHECK(efr32_sync_unpack_vitals(&f, &v) == 0);
+    CHECK(v.vital_state == VITAL_STATE_DEEP);
+
+    CHECK(find_json_hex_field(txt, "zigbee_status_frame_hex", hex, sizeof(hex)) == 1);
+    CHECK(hex_to_bytes(hex, raw, sizeof(raw), &len) == 0);
+    CHECK(efr32_sync_decode_raw(raw, &f) == 0);
+    CHECK(efr32_sync_unpack_zigbee_status(&f, &st) == 0);
+    CHECK((st.flags & EFR32_ZB_FLAG_JOINED) != 0u);
+
+    free(txt);
+    printf("PASS: sync_proto_golden.json verified (EFR32_Zigbee wire parity)\n");
+    return 0;
+}
+
+static int verify_host_frame_golden(const char *path)
+{
+    char *txt;
+    const char *p;
+    uint8_t buf[HOST_FRAME_MAX_WIRE];
+    uint8_t payload_buf[HOST_FRAME_MAX_PAYLOAD];
+    host_frame_decoder_t dec;
+    host_frame_t hf;
+    char hex[HOST_FRAME_MAX_WIRE * 2u + 8u];
+    size_t len;
+    size_t i;
+    int valid_checked;
+
+    txt = read_file_text(path, NULL);
+    CHECK(txt != NULL);
+
+    host_frame_decoder_init(&dec, payload_buf, HOST_FRAME_MAX_PAYLOAD);
+    p = strstr(txt, "\"valid\"");
+    CHECK(p != NULL);
+    valid_checked = 0;
+
+    while ((p = strstr(p, "\"frame_hex\"")) != NULL) {
+        const char *inv;
+        inv = strstr(txt, "\"invalid\"");
+        if ((inv != NULL) && (p > inv)) {
+            break;
+        }
+        CHECK(find_json_hex_field(p, "frame_hex", hex, sizeof(hex)) == 1);
+        CHECK(hex_to_bytes(hex, buf, sizeof(buf), &len) == 0);
+        host_frame_decoder_reset(&dec);
+        {
+            int got;
+            got = 0;
+            for (i = 0u; i < len; i++) {
+                if (host_frame_decoder_feed(&dec, buf[i], &hf) == 1) {
+                    got = 1;
+                }
+            }
+            CHECK(got == 1);
+        }
+        valid_checked++;
+        p += 11;
+    }
+    CHECK(valid_checked >= 7);
+
+    /* Verify garbage_and_resync stream emits 2 valid frames */
+    p = strstr(txt, "\"bytes_hex\"");
+    CHECK(p != NULL);
+    CHECK(find_json_hex_field(p, "bytes_hex", hex, sizeof(hex)) == 1);
+    CHECK(hex_to_bytes(hex, buf, sizeof(buf), &len) == 0);
+    host_frame_decoder_reset(&dec);
+    {
+        int found;
+        found = 0;
+        for (i = 0u; i < len; i++) {
+            if (host_frame_decoder_feed(&dec, buf[i], &hf) == 1) {
+                found++;
+            }
+            while (host_frame_decoder_drain(&dec, &hf) == 1) {
+                found++;
+            }
+        }
+        CHECK(found == 2);
+    }
+
+    free(txt);
+    printf("PASS: host_frame_golden.json verified (%d valid + resync stream)\n", valid_checked);
+    return 0;
+}
+
+static int dump_samples(int mode)
+{
+    zcl_efr32_state_t zcl;
+    zcl_efr32_snapshot_t snap;
+    efr32_uart_mux_t mux;
+    efr32_uart_mux_rx_t rx;
+    ws_codec_state_t ws;
+    efr32_test_harness_t th;
+    char out[768];
+    uint8_t b1[1];
+    uint8_t b2[2];
+    uint8_t b4[4];
+    uint8_t rep[16];
+    uint16_t rep_len;
+    uint8_t hf[64];
+    size_t hf_len;
+    size_t i;
+
+    zcl_efr32_init(&zcl);
+    efr32_uart_mux_init(&mux);
+    ws_codec_init(&ws);
+    efr32_test_harness_start(&th, EFR32_TEST_MODE_FULL_HIL, 1u, 1000UL);
+    efr32_test_harness_on_permit_join(&th, 1000UL);
+    efr32_test_harness_on_device_join(&th, 0x2201u, 2500UL);
+    efr32_test_harness_on_ias_enrolled(&th);
+    efr32_test_harness_arm_ias_trigger(&th, 3000UL);
+
+    b1[0] = 1u;
+    (void)zcl_efr32_on_report_attr(&zcl, 0x2201u, 1u, ZCL_EFR32_CLUSTER_OCCUPANCY, 0x0000u, b1, 1u, 230u, -44, 3100UL);
+    wr_f32_le(b4, 65.4f);
+    (void)zcl_efr32_on_report_attr(&zcl, 0x2201u, 1u, ZCL_EFR32_CLUSTER_ANALOG_IN, 0x0055u, b4, 4u, 230u, -44, 3110UL);
+    wr_f32_le(b4, 14.2f);
+    (void)zcl_efr32_on_report_attr(&zcl, 0x2201u, 2u, ZCL_EFR32_CLUSTER_ANALOG_IN, 0x0055u, b4, 4u, 230u, -44, 3120UL);
+    wr_f32_le(b4, 91.0f);
+    (void)zcl_efr32_on_report_attr(&zcl, 0x2201u, 3u, ZCL_EFR32_CLUSTER_ANALOG_IN, 0x0055u, b4, 4u, 230u, -44, 3130UL);
+    wr_u16_le(b2, VITAL_STATE_LIGHT);
+    (void)zcl_efr32_on_report_attr(&zcl, 0x2201u, 4u, ZCL_EFR32_CLUSTER_MULTISTATE, 0x0055u, b2, 2u, 230u, -44, 3140UL);
+    (void)zcl_efr32_on_ias_zone_notif(&zcl, 0x2201u, 5u, 0u, 230u, -44, 3200UL);
+    efr32_test_harness_on_ias_notif(&th, 3200UL);
+    wr_u16_le(b2, ZCL_EFR32_AWAKE_NONE);
+    (void)zcl_efr32_on_report_attr(&zcl, 0x2201u, 6u, ZCL_EFR32_CLUSTER_MULTISTATE, 0x0055u, b2, 2u, 230u, -44, 3210UL);
+    efr32_test_harness_on_rf_sample(&th, 230u, -44);
+
+    (void)host_ctrl_encode_reply(rep, sizeof(rep), HOST_CTRL_CMD_PING, 1u, HOST_CTRL_STATUS_OK, NULL, 0u, &rep_len);
+    (void)host_frame_encode(hf, sizeof(hf), HOST_STREAM_CONTROL, 1u, rep, rep_len, &hf_len);
+    for (i = 0u; i < hf_len; i++) {
+        (void)efr32_uart_mux_feed_byte(&mux, hf[i], 3300UL, &rx);
+    }
+    (void)host_ctrl_encode_reply(rep, sizeof(rep), HOST_CTRL_CMD_GET_VERSION, 2u, HOST_CTRL_STATUS_OK, NULL, 0u, &rep_len);
+    (void)host_frame_encode(hf, sizeof(hf), HOST_STREAM_CONTROL, 2u, rep, rep_len, &hf_len);
+    for (i = 0u; i < hf_len; i++) {
+        (void)efr32_uart_mux_feed_byte(&mux, hf[i], 3310UL, &rx);
+    }
+
+    zcl_efr32_snapshot(&zcl, &snap);
+    CHECK(ws_codec_format_vitals_json(&ws, &snap, out, sizeof(out)) > 0u);
+    if (mode == 1) {
+        puts(out);
+        return 0;
+    }
+    CHECK(efr32_test_harness_format_json(&th, &zcl, &mux, &ws, out, sizeof(out)) > 0u);
+    puts(out);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if ((argc == 3) && (strcmp(argv[1], "--verify-sync-golden") == 0)) {
+        return verify_sync_golden(argv[2]);
+    }
+    if ((argc == 3) && (strcmp(argv[1], "--verify-host-frame-golden") == 0)) {
+        return verify_host_frame_golden(argv[2]);
+    }
+    if ((argc == 2) && (strcmp(argv[1], "--dump-vitals-json") == 0)) {
+        return dump_samples(1);
+    }
+    if ((argc == 2) && (strcmp(argv[1], "--dump-test-report") == 0)) {
+        return dump_samples(2);
+    }
+
+    CHECK(test_bsp_v12() == 0);
+    CHECK(test_uart_mux() == 0);
+    CHECK(test_zcl_and_fail_closed() == 0);
+    CHECK(test_ws_json_and_hil_harness() == 0);
+
+    printf("PASS: test_gateway_core (BSP V1.2, UART mux, ZCL EP1-6 fail-closed, WS JSON, 7-gate HIL)\n");
+    return 0;
+}

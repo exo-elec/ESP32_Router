@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Source-level mutation tests verifying every safety, BSP, protocol, and HIL gate has real test coverage."""
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SRCS = [
+    '00_common/sync_proto.c',
+    '00_common/host_frame.c',
+    '10_phy/bsp_s3h2_v12.c',
+    '20_datalink/efr32_uart_mux.c',
+    '30_network/zcl_efr32.c',
+    '60_presentation/ws_json_codec.c',
+    '70_application/75_core/efr32_test_harness.c',
+    'tests/test_gateway_core.c',
+]
+
+MUTANTS = [
+    ('bsp_disable_collision_check', '10_phy/bsp_s3h2_v12.c',
+     'errs |= BSP_ERR_GPIO_COLLISION;', '/* mutant */'),
+    ('bsp_disable_strapping_check', '10_phy/bsp_s3h2_v12.c',
+     'errs |= BSP_ERR_STRAPPING_CONFLICT;', '/* mutant */'),
+    ('bsp_disable_octal_psram_check', '10_phy/bsp_s3h2_v12.c',
+     'errs |= BSP_ERR_OCTAL_PSRAM_PIN;', '/* mutant */'),
+    ('bsp_disable_flash_size_check', '10_phy/bsp_s3h2_v12.c',
+     'errs |= BSP_ERR_INVALID_FLASH_SIZE;', '/* mutant */'),
+    ('bsp_disable_port_collision', '10_phy/bsp_s3h2_v12.c',
+     'errs |= BSP_ERR_INVALID_BAUD;', '/* mutant */'),
+    ('mux_skip_ctrl_reply_status_ok', '20_datalink/efr32_uart_mux.c',
+     'if (rep.status != HOST_CTRL_STATUS_OK)', 'if (0)'),
+    ('mux_disable_ping_counter', '20_datalink/efr32_uart_mux.c',
+     'mux->ping_replies_ok++;', '/* mutant */'),
+    ('mux_disable_timeout_tick', '20_datalink/efr32_uart_mux.c',
+     'return host_frame_decoder_check_timeout(', 'return 0u; (void)host_frame_decoder_check_timeout('),
+    ('zcl_disable_nan_reject', '30_network/zcl_efr32.c',
+     'if ((bits & 0x7F800000UL) == 0x7F800000UL)', 'if (0)'),
+    ('zcl_disable_quality_25_guard', '30_network/zcl_efr32.c',
+     'if ((occ != 0u) && (qual >= ZCL_EFR32_MIN_QUALITY_PCT))', 'if (occ != 0u)'),
+    ('zcl_disable_65s_stale_timeout', '30_network/zcl_efr32.c',
+     'if (elapsed >= ZCL_EFR32_STALE_TIMEOUT_MS)', 'if (0)'),
+    ('zcl_leak_fall_when_unoccupied', '30_network/zcl_efr32.c',
+     '((occ != 0u) && ((st->raw_ias_status & ZCL_EFR32_IAS_ALARM1_FALL) != 0u))',
+     '((st->raw_ias_status & ZCL_EFR32_IAS_ALARM1_FALL) != 0u)'),
+    ('ws_allow_13_zones', '60_presentation/ws_json_codec.c',
+     'if ((zone_count < 0) || (zone_count > (int)WS_CODEC_MAX_ZONES))', 'if (zone_count < 0)'),
+    ('ws_allow_empty_room_id', '60_presentation/ws_json_codec.c',
+     '(room_id[0] == \'\\0\'))', '(0))'),
+    ('hil_disable_ias_latency_gate', '70_application/75_core/efr32_test_harness.c',
+     '(th->ias_latency_ms <= EFR32_TEST_MAX_IAS_LATENCY_MS)', '(1)'),
+    ('hil_disable_rssi_margin_gate', '70_application/75_core/efr32_test_harness.c',
+     '((int32_t)th->rssi_min_dbm >= (int32_t)EFR32_TEST_MIN_RSSI_DBM)', '(1)'),
+]
+
+
+def main() -> int:
+    root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
+    killed = 0
+    survivors = []
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp) / 'repo'
+        for d in ('00_common', '10_phy', '20_datalink', '30_network', '60_presentation', '70_application', 'tests'):
+            shutil.copytree(root / d, work / d)
+
+        for name, rel, old, new in MUTANTS:
+            target = work / rel
+            orig = target.read_text(encoding='utf-8')
+            if old not in orig:
+                print('MUTATION SETUP ERROR: pattern not found for %s in %s' % (name, rel))
+                return 1
+            target.write_text(orig.replace(old, new, 1), encoding='utf-8')
+            exe = Path(tmp) / ('mut_' + name)
+            comp = subprocess.run(
+                ['gcc', '-std=c89', '-pedantic-errors', '-D_ISOC99_SOURCE', '-O1', '-I', str(work)]
+                + [str(work / s) for s in SRCS] + ['-o', str(exe)],
+                capture_output=True, text=True,
+            )
+            if comp.returncode != 0:
+                killed += 1
+            else:
+                run = subprocess.run([str(exe)], capture_output=True, text=True)
+                if run.returncode != 0:
+                    killed += 1
+                else:
+                    survivors.append(name)
+            target.write_text(orig, encoding='utf-8')
+
+    if survivors:
+        print('MUTATION SURVIVORS:', survivors)
+        return 1
+    print('PASS: test_mutations (%d/%d mutants killed, 0 survivors)' % (killed, len(MUTANTS)))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

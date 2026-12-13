@@ -1,84 +1,95 @@
-# ESP Thread Border Router SDK
+<div align="center" style="text-align: center;">
 
-ESP-THREAD-BR is the official Espressif Thread Border Router SDK. It supports all fundamental network features to build a [Thread Border Router](https://openthread.io/guides/border-router) (BR) and integrates rich product level features for quick productization.
+<h1>ESP32_Router · EFR32 Gateway &amp; Test Platform (`dev/S3H2`)</h1>
 
-<a href="https://espressif.github.io/esp-launchpad/?flashConfigURL=https%3A%2F%2Fespressif.github.io%2Fesp-thread-br%2Flaunchpad%2Flaunchpad.toml"><img src="https://img.shields.io/badge/Try_With-ESP_Launchpad-0066CC?logo=espressif" alt="Try it with ESP Launchpad" width="200" height="28"></a>
-<a href="https://docs.espressif.com/projects/esp-thread-br/en/latest/"><img src="https://img.shields.io/badge/ESP_Thread_BR-Documentation-0066CC?logo=espressif" alt="ESP Thread BR Documentation" width="200" height="28"></a>
-<a href="https://developer.espressif.com/tags/thread/"><img src="https://img.shields.io/badge/Espressif_Thread-Blog_Series-0066CC?logo=espressif" alt="Espressif Thread Blogs" width="200" height="28"></a>
+<p><b>Espressif ESP Thread Border Router / Zigbee Gateway V1.2 (ESP32-S3-WROOM-1-M0N4R2 4 MB + ESP32-H2-MINI-1 + W5500 Sub-Ethernet LAN): official Zigbee 3.0 Coordinator &amp; OpenThread Border Router stack, OSI 7-layer strict-C89 core, EFR32_Flutter WebSocket bridge, and 7-gate EFR32 HIL test platform.</b></p>
 
-# Software Components
+<h3>
+  <a href="#hardware">Hardware V1.2</a> ·
+  <a href="#osi-architecture">OSI Architecture</a> ·
+  <a href="#flashing-both-chips">Build &amp; Dual-Chip Flash</a> ·
+  <a href="#verify">Host &amp; CI Checks</a> ·
+  <a href="#docs">Design Docs</a>
+</h3>
 
-![esp_br_solution](docs/images/esp-thread-border-router-solution.png)
+[![Branch](https://img.shields.io/badge/Branch-dev%2FS3H2-blue)](https://github.com/exo-elec/ESP32_Router/tree/dev/S3H2)
+[![Hardware](https://img.shields.io/badge/Hardware-V1.2%20(4MB%20%2B%20W5500)-green)](docs/hardware/BSP-V1.2.md)
+[![Bench](https://img.shields.io/badge/Board%20Bring--Up-pending%20hardware-orange)](docs/HANDOFF.md)
 
-The SDK is built on top of [ESP-IDF](https://github.com/espressif/esp-idf) and [OpenThread](https://github.com/openthread/openthread). The BR implementation is provided as pre-built library in ESP-IDF.
+</div>
 
-# Hardware Platforms
+------
 
-The hardware required for a Thread BR comprises two separate SoCs:
+> **Evidence boundary:** No physical ESP32-S3/H2 board has run this firmware yet. All current green checks are host strict-C89 compilation, OSI 7-layer enforcement, schematic pinmux verification, 4 MB/8 MB partition audits, `EFR32_Zigbee` golden wire round-trips, `EFR32_Flutter` WebSocket JSON schema checks, and mutation tests (`python3 tools/run_checks.py`). Branch `main` remains untouched at upstream `espressif/esp-thread-br` (`14fee1d`).
 
-* An ESP32 series SoC (ESP32, ESP32-C, ESP32-S, etc) loaded with ESP Thread BR and OpenThread Stack.
-* An ESP32-H 802.15.4 SoC loaded with OpenThread RCP.
+<a id="hardware"></a>
 
-## ESP Thread Border Router Board
+## Hardware Target (Confirmed V1.2 + Sub-Ethernet LAN)
 
-The [ESP Thread Border Router](https://docs.espressif.com/projects/esp-thread-br/en/latest/hardware_platforms.html) board provides an integrated module of an ESP32-S3 SoC and an ESP32-H2 RCP. A Sub-Ethernet daughter board is available if an Ethernet-based Border Router is required.
+- **Main Board:** Espressif **ESP Thread Border Router / Zigbee Gateway V1.2** (`ESP32-S3-WROOM-1-M0N4R2` **4 MB Flash + 2 MB PSRAM** host + `ESP32-H2-MINI-1-D4N2` 802.15.4 RCP, wired internally on `GPIO17/18` UART1 + `GPIO7/8` auto-RCP RESET/BOOT + `GPIO10..13` 4-wire PTA).
+- **LAN Daughter Board (mounted on top of `J4`):** **Sub-Ethernet V1.0** (`Wiznet W5500` on `SPI2` `GPIO21/45/38/41/39/40`, 3-pos `PMODE` DIP switches all **OFF** = auto-negotiation).
+- **Local Official Reference Library (`docs/hardware/reference/`):** Official Espressif schematics (`v1.3` Sheet 2 Rev 1.2 + `Sub-Ethernet v1.0`), `ESP32-S3-WROOM-1` / `ESP32-H2-MINI-1` / `W5500` datasheets, and 3D `.STEP` CAD archives (see [`docs/hardware/SCHEMATICS.md`](docs/hardware/SCHEMATICS.md) or run `./docs/hardware/reference/fetch_hardware_docs.sh`).
 
-![br_dev_kit](docs/images/esp-thread-border-router-board-front.webp)
+<a id="osi-architecture"></a>
 
-The two SoCs are connected with following interfaces:
-* UART for serial communication
-* RESET and BOOT pins for RCP Update
-* PTA wires for RF coexistence
+## OSI 7-Layer Structure (Matching `EFR32_Zigbee` & `C2000_RADAR`)
 
-This board is used as the default configuration for the [Basic Thread Border Router example](examples/basic_thread_border_router).
+Includes flow strictly upward (`tools/check_layers.py`), strict C89 zero-heap (`tools/check_c89.py`), zero vendor SDK leakage inside the portable stack:
 
-## M5Stack Thread Border Router
+- `00_common/` — `board_pins.h` (V1.2 schematic pins), `fw_version.h` (`0.1.0`), byte-identical `EFR32_Zigbee` codecs `sync_proto.{h,c}` (`0xCA 0x5E`) & `host_frame.{h,c}` (`0xA5 0x5A`)
+- `10_phy/` — `bsp_s3h2_v12.{h,c}` (V1.2 BSP descriptor, 4 MB flash/PSRAM, W5500 SPI2, strapping & GPIO collision checks)
+- `20_datalink/` — `efr32_uart_mux.{h,c}` (optional J4 `UART0` `GPIO43/44` dual `sync_proto` + `host_frame` demux & `PING`/`GET_VERSION` probes)
+- `30_network/` — `zcl_efr32.{h,c}` (Zigbee 3.0 ZCL `EP1..EP6` + IAS Zone `0x0500` CIE aggregator + `< 25%` quality & `65 s` fail-closed guards)
+- `60_presentation/` — `ws_json_codec.{h,c}` (`EFR32_Flutter` `VitalsReading.fromJson()` JSON + `flash_zone.push/pull` & `ir.*`/`plug.*` control router)
+- `70_application/75_core/` — `efr32_test_harness.{h,c}` (7-gate automated RF + HIL bench grader & JSON report emitter)
+- `firmware/` — Three build-ready ESP-IDF `v5.5.6` targets rebased on official Espressif SDKs:
+  - `firmware/rcp_h2/` — Unified `ESP32-H2` `ot_rcp` overlay (`CONFIG_OPENTHREAD_NCP_VENDOR_HOOK=y`, serves both Zigbee & Thread!)
+  - `firmware/zigbee_gateway/` — **Phase 1 (Now):** Official `espressif/esp-zigbee-sdk` `v2.1.1` Coordinator + W5500 Ethernet + `WS /vitals` (`:8765`) + REST `/api/v1/*` + USB2 CLI
+  - `firmware/thread_br/` — **Phase 2 (Thread / Matter 1.5):** Official forked `espressif/esp-thread-br` (`14fee1d`) Border Router + W5500 Ethernet + Web GUI
 
-The [M5Stack Thread Border Router](https://shop.m5stack.com/products/m5stack-thread-border-router) is a ready-to-use Thread Border Router solution built with the [M5Stack CoreS3](https://shop.m5stack.com/products/m5stack-cores3-esp32s3-lotdevelopment-kit) (ESP32-S3) and the [ESP32-H2 Thread/Zigbee Gateway Module](https://shop.m5stack.com/products/esp32-h2-thread-zigbee-gateway-module).
+<a id="flashing-both-chips"></a>
 
-![m5stack_thread_br](examples/m5stack_thread_border_router/images/M5Stack-Thread-Border-Router.png)
+## Build & Dual-Chip Flashing (ESP32-S3 + ESP32-H2)
 
-Key features of the M5Stack Thread Border Router:
-* **Touchscreen Interface**: The M5Stack CoreS3's built-in touchscreen enables intuitive interaction for Thread network management and credential sharing.
-* **Credential Sharing**: Supports the Thread 1.4 Credential Sharing feature, allowing secure retrieval and configuration of Thread network credentials via an ephemeral key (ePSKc).
-* **Wi-Fi Configuration**: On first boot, the device starts in SoftAP mode, providing a web-based Wi-Fi configuration interface.
+Install **ESP-IDF `v5.5.6`** (`./install.sh esp32s3,esp32h2` and `source ~/esp/esp-idf/export.sh`).
 
-This board is used as the default configuration for the [M5Stack Thread Border Router example](examples/m5stack_thread_border_router).
+### Method 1 (Recommended — 1 USB-C Cable on **USB2** Only)
+`ESP32-S3` controls `ESP32-H2` `EN` (`GPIO7`), `BOOT` (`GPIO8`), and `UART0` (`GPIO17/18`). `AUTO_UPDATE_RCP=y` packs the `ESP32-H2` image into `rcp_fw` SPIFFS and **automatically flashes `ESP32-H2` on first boot**:
 
-### Standalone Modules
+```bash
+# 1. Build unified ESP32-H2 ot_rcp binary (no cable needed on USB1):
+./tools/build.sh rcp
 
-The SDK also supports manually connecting an IEEE802.15.4-capable DevKit (e.g. ESP32-H2) RCP to an ESP32 series DevKit. Communication between RCP and SoC is over UART. Please refer to the [Standalone RCP Guide](examples/basic_thread_border_router/README_standalone_RCP.md) for detailed wiring instructions. Specific instructions for the ESP32-P4 can be found [here](examples/basic_thread_border_router/README_esp32p4.md).
+# 2. Plug USB2 (lower port, near ESP32-S3) and flash Phase 1 Zigbee Gateway (V1.2 4 MB + W5500):
+./tools/build.sh zigbee --port /dev/ttyACM0 --erase --flash-monitor
 
-Recommended main processor and RCP combinations:
+# (Or flash Phase 2 OpenThread Border Router on the exact same V1.2 board:)
+./tools/build.sh thread --port /dev/ttyACM0 --erase --flash-monitor
+```
 
-| Main Processor                                                    | RCP      | Use Case                                              |
-|-------------------------------------------------------------------|----------|-------------------------------------------------------|
-| [ESP32-P4](https://www.espressif.com/en/products/socs/esp32-p4)   | ESP32-C6 | High-performance applications with AI/ML capabilities |
-| [ESP32-C5](https://www.espressif.com/en/products/socs/esp32-c5)   | ESP32-H2 | Dual-band Wi-Fi (2.4 GHz + 5 GHz) support             |
-| [ESP32-C61](https://www.espressif.com/en/products/socs/esp32-c61) | ESP32-H2 | Wi-Fi 6 (802.11ax) support                            |
-| [ESP32-S3](https://www.espressif.com/en/products/socs/esp32-s3)   | ESP32-H2 | General-purpose with display/camera support           |
+### Method 2 (Direct 2-Port Manual Flash — Optional Recovery)
+```bash
+# 1. Plug USB1 (upper port, near ESP32-H2) and flash ESP32-H2 directly:
+./tools/build.sh rcp --port /dev/ttyACM0 --flash
 
-For standalone modules, we recommend the [ot_br](https://github.com/espressif/esp-idf/tree/master/examples/openthread/ot_br) example in esp-idf as a quick start. For a more comprehensive set of features, the [Basic Thread Border Router example](examples/basic_thread_border_router) is also supported.
+# 2. Plug USB2 (lower port, near ESP32-S3) and flash ESP32-S3:
+./tools/build.sh zigbee --port /dev/ttyACM0 --erase --flash-monitor
+```
 
-# Provided Features
+Pass `--net wifi` when the Sub-Ethernet board is detached, or `--flash-size 8mb` on V1.3 `N8R2` boards.
 
-These features are currently provided by the SDK:
+<a id="verify"></a>
 
-* **Bi-directional IPv6 Connectivity**: The devices on the backbone link (typically Wi-Fi or Ethernet) and the Thread network can reach each other.
-* **Service Discovery Delegate**: The devices on the Thread network can find the mDNS services on the backbone link.
-* **Service Registration Server**: The devices on the Thread network can register services to the BR for devices on the backbone link to discover.
-* **Multicast Forwarding**: The devices joining the same multicast group on the backbone link and the Thread network can be reached with one single multicast.
-* **NAT64**: The devices can access the IPv4 Internet via the BR.
-* **Credential Sharing**: The BR could safely share administrative access and allow extracting the network credentials of the network.
-* **TREL**: It enables Thread devices to communicate directly over IPv6-based links other than IEEE 802.15.4, including Wi-Fi and Ethernet.
-* **RCP Update**: The built BR image will contain an updatable RCP image and can automatically update the RCP on version mismatch or RCP failure.
-* **Web GUI**: The BR will enable a web server and provide some practical functions including Thread network discovery, network formation, status query and topology monitor.
-* **RF Coexistence**: The BR supports optional external coexistence, a feature that enhances the transmission performance when there are channel conflicts between the Wi-Fi and Thread networks.
+## Host & CI Verification
 
-# Resources
+```bash
+python3 tools/run_checks.py
+```
 
-* Documentation for the latest version: https://docs.espressif.com/projects/esp-thread-br/. This documentation is built from the [docs directory](docs) of this repository.
+<a id="docs"></a>
 
-* [Check the Issues section on github](https://github.com/espressif/esp-thread-br/issues) if you find a bug or have a feature request. Please check existing Issues before opening a new one.
+## Design & Hardware Documentation
 
-* If you're interested in contributing to ESP-THREAD-BR, please check the [Contributions Guide](https://docs.espressif.com/projects/esp-idf/en/latest/contribute/index.html).
+- [`DESIGN.md`](DESIGN.md) · [`AGENTS.md`](AGENTS.md) · [`SOURCE.md`](SOURCE.md) · [`docs/HANDOFF.md`](docs/HANDOFF.md)
+- [`docs/hardware/BSP-V1.2.md`](docs/hardware/BSP-V1.2.md) · [`docs/hardware/PINS.md`](docs/hardware/PINS.md) · [`docs/hardware/SCHEMATICS.md`](docs/hardware/SCHEMATICS.md)
+- [`docs/architecture/SYSTEM-ARCHITECTURE.md`](docs/architecture/SYSTEM-ARCHITECTURE.md) · [`docs/architecture/EFR32-GATEWAY-PROTOCOL.md`](docs/architecture/EFR32-GATEWAY-PROTOCOL.md) · [`docs/architecture/EFR32-TEST-PLATFORM.md`](docs/architecture/EFR32-TEST-PLATFORM.md)

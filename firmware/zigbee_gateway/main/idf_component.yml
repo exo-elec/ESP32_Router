@@ -1,0 +1,12 @@
+## IDF Component Manager Manifest File (rebased on espressif/esp-zigbee-sdk v2.1.1, 1c634c9)
+dependencies:
+  idf:
+    version: ">=5.2.0"
+  espressif/esp-zigbee-lib:
+    version: ">=2.0.0"
+  espressif/esp_rcp_update:
+    version: "~1.7.0"
+  espressif/mdns:
+    version: "^1.0.0"
+  protocol_examples_common:
+    path: ${IDF_PATH}/examples/common_components/protocol_examples_common

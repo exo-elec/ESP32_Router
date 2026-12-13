@@ -1,5 +1,0 @@
-[codespell]
-skip = _build
-ignore-regex = _
-ignore-words-list = ot
-write-changes = true

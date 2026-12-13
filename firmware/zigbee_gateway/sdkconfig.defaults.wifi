@@ -1,0 +1,4 @@
+# Overlay: Wi-Fi STA backbone (when Sub-Ethernet daughter board is detached)
+# Set Wi-Fi SSID/password locally via `idf.py menuconfig` — never commit credentials!
+CONFIG_EXAMPLE_CONNECT_ETHERNET=n
+CONFIG_EXAMPLE_CONNECT_WIFI=y

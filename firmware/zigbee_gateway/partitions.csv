@@ -1,0 +1,9 @@
+# V1.2 Default 4 MB Flash Partition Table (ESP32-S3-WROOM-1-M0N4R2)
+# Total allocated: 3,240 KiB / 4,096 KiB (856 KiB headroom)
+# Name,     Type, SubType, Offset, Size, Flags
+nvs,        data, nvs,      , 0x6000,
+otadata,    data, ota,      , 0x2000,
+phy_init,   data, phy,      , 0x1000,
+factory,    app,  factory,  , 2560K,
+zb_fct,     data, fat,      , 4K,
+rcp_fw,     data, spiffs,   , 640K,

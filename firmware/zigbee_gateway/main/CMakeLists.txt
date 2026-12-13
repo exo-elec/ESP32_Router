@@ -1,0 +1,29 @@
+idf_component_register(
+    SRCS
+        "zigbee_gateway.c"
+        "zigbee_rcp.c"
+        "exo_ws_server.c"
+        "exo_uart_bench.c"
+        "../../../00_common/sync_proto.c"
+        "../../../00_common/host_frame.c"
+        "../../../10_phy/bsp_s3h2_v12.c"
+        "../../../20_datalink/efr32_uart_mux.c"
+        "../../../30_network/zcl_efr32.c"
+        "../../../60_presentation/ws_json_codec.c"
+        "../../../70_application/75_core/efr32_test_harness.c"
+    INCLUDE_DIRS
+        "."
+        "../../.."
+    PRIV_REQUIRES
+        vfs
+        nvs_flash
+        openthread
+        spiffs
+        esp_wifi
+        esp_eth
+        esp_netif
+        esp_http_server
+        esp_timer
+        driver
+        console
+)
