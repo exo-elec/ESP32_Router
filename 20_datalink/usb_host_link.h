@@ -57,6 +57,12 @@ extern "C" {
 #define USB_CTRL_CMD_EXIT_FRAMED      0x1Fu /* sends OK then returns USB2 to plain ASCII CLI */
 #define USB_CTRL_CMD_GET_RULES        0x20u /* reply: edge_rules_format_json UTF-8 */
 #define USB_CTRL_CMD_SET_RULE         0x21u /* req: [op(0=del,1=add,2=en,3=dis), id, trig, sh_lo, sh_hi, ep, act, cd_s] */
+#define USB_CTRL_CMD_GET_LAN_PLUGS    0x22u /* reply: lan_plug_format_json UTF-8 (configured + discovered Wi-Fi plugs) */
+#define USB_CTRL_CMD_SET_LAN_PLUG     0x23u /* req: UTF-8 pipe cmd (add|..., del|id, cmd|id|act) */
+#define USB_CTRL_CMD_LAN_PLUG_SCAN    0x24u /* req: empty; triggers UDP 6666/6667 + mDNS _ewelink/_shelly scan */
+#define USB_CTRL_CMD_GET_AWS          0x25u /* reply: aws_iot_format_status_json UTF-8 (device_id, mdns, AWS status) */
+#define USB_CTRL_CMD_SET_AWS          0x26u /* req: UTF-8 pipe cmd (cfg|endpoint|port|en, pem|ca/cert/key|<PEM>) */
+#define USB_CTRL_CMD_BLE_SETUP        0x27u /* req: empty(get) or [0|1](adv off/on); reply: ble_setup_format_info_json */
 
 /* SET_RELAY_MASK (0x03) subscription bitmask (u16 LE). */
 #define USB_RELAY_BIT_ZIGBEE_SYNC     0x0001u /* Stream 1: 32 B sync_proto v2 from Zigbee ZCL */

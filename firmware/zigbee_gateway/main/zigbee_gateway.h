@@ -124,6 +124,7 @@ exo_gw_runtime_t *exo_gw_get_runtime(void);
 uint32_t exo_gw_now_ms(void);
 esp_err_t exo_gw_open_permit_join(uint8_t seconds);
 esp_err_t exo_gw_wifi_connect(const char *ssid, const char *password);
+esp_err_t exo_gw_wifi_clear(void);
 void exo_gw_publish_current_vitals(void);
 void exo_gw_raise_dtc(uint16_t code, uint16_t detail, bool critical);
 void exo_gw_clear_dtc_active(uint16_t code);

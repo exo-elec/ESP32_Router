@@ -89,7 +89,7 @@ def main() -> int:
 
     # 3. Verify every OSI .c source is registered in zigbee_gateway/main/CMakeLists.txt
     zb_cmake = (root / 'firmware' / 'zigbee_gateway' / 'main' / 'CMakeLists.txt').read_text(encoding='utf-8')
-    for layer in ('00_common', '10_phy', '20_datalink', '30_network', '60_presentation', '70_application'):
+    for layer in ('00_common', '10_phy', '20_datalink', '30_network', '40_transport', '60_presentation', '70_application'):
         for cf in sorted((root / layer).rglob('*.c')):
             rel = cf.relative_to(root).as_posix()
             if rel not in zb_cmake:

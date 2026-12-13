@@ -47,10 +47,13 @@
 #include "ezbee/zcl/cluster/on_off.h"
 #include "ezbee/zcl/cluster/on_off_desc.h"
 
+#include "aws_iot_client.h"
+#include "ble_setup_gatt.h"
 #include "exo_board_io.h"
 #include "exo_persist_nvs.h"
 #include "exo_uart_bench.h"
 #include "exo_ws_server.h"
+#include "lan_plug_client.h"
 #include "zigbee_gateway.h"
 
 static const char *TAG = "EXO_ZB_GW";
@@ -77,6 +80,7 @@ void exo_gw_publish_current_vitals(void)
     zcl_efr32_snapshot_t snap;
     edge_rule_fire_t fires[EDGE_RULES_MAX];
     size_t fire_count = 0u;
+    uint8_t zb_dev_cnt = 0u;
     uint32_t now_ms = exo_gw_now_ms();
     int64_t t0 = esp_timer_get_time();
 
@@ -85,6 +89,11 @@ void exo_gw_publish_current_vitals(void)
         len = ws_codec_format_vitals_json(&s_rt.ws_codec, &snap, json_buf, sizeof(json_buf));
         have_sync = (zcl_efr32_pack_sync_frame(&snap, s_sync_seq++, sync_frame) == 0);
         fire_count = edge_rules_evaluate(&s_rt.rules, &snap, now_ms, fires, EDGE_RULES_MAX);
+        for (size_t i = 0u; i < ZB_MESH_MAX_DEVICES; i++) {
+            if (s_rt.mesh.devices[i].used) {
+                zb_dev_cnt++;
+            }
+        }
         xSemaphoreGive(s_rt.lock);
     }
     gw_prof_record_us(GW_PROF_SLOT_WS_FORMAT, (uint32_t)(esp_timer_get_time() - t0));
@@ -104,14 +113,22 @@ void exo_gw_publish_current_vitals(void)
         exo_board_io_pulse_activity();
     }
     for (size_t i = 0u; i < fire_count; i++) {
-        ESP_LOGI(TAG, "Local rule #%u fired (%s -> 0x%04hx ep=%u %s)",
+        uint8_t lan_slot = lan_plug_virt_short_to_slot(fires[i].target_short);
+        ESP_LOGI(TAG, "Local rule #%u fired (%s -> 0x%04hx [%s] ep=%u %s)",
                  (unsigned)fires[i].rule_id,
                  edge_rules_trigger_name(fires[i].trigger),
                  fires[i].target_short,
+                 (lan_slot > 0u) ? "wifi_lan" : "zigbee",
                  (unsigned)fires[i].target_ep,
                  edge_rules_action_name(fires[i].action));
-        (void)exo_gw_send_plug_onoff(fires[i].target_short, fires[i].target_ep, fires[i].action);
+        if (lan_slot > 0u) {
+            (void)gw_lan_plug_cmd(lan_slot, fires[i].action);
+        } else {
+            (void)exo_gw_send_plug_onoff(fires[i].target_short, fires[i].target_ep, fires[i].action);
+        }
     }
+    aws_iot_client_publish_vitals(snap.occupied, snap.hr_bpm_x10, snap.rr_rpm_x10,
+                                  snap.fall_alert, snap.bed_exit, zb_dev_cnt);
 }
 
 void exo_gw_raise_dtc(uint16_t code, uint16_t detail, bool critical)
@@ -548,6 +565,10 @@ static void on_got_ip_event(void *arg, esp_event_base_t base, int32_t event_id, 
             s_ws_started = true;
         }
     }
+    char ip_str[20];
+    snprintf(ip_str, sizeof(ip_str), IPSTR, IP2STR(&ev->ip_info.ip));
+    aws_iot_client_on_ip_ready(ip_str);
+    gw_ble_setup_notify_status();
 }
 
 static void on_eth_event(void *arg, esp_event_base_t base, int32_t event_id, void *event_data)
@@ -594,11 +615,8 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t event_id, vo
     }
 }
 
-esp_err_t exo_gw_wifi_connect(const char *ssid, const char *password)
+static esp_err_t wifi_ensure_started(void)
 {
-    if ((ssid == NULL) || (ssid[0] == '\0')) {
-        return ESP_ERR_INVALID_ARG;
-    }
     if (!s_wifi_inited) {
         if (esp_netif_get_handle_from_ifkey("WIFI_STA_DEF") == NULL) {
             esp_netif_create_default_wifi_sta();
@@ -607,12 +625,21 @@ esp_err_t exo_gw_wifi_connect(const char *ssid, const char *password)
         if (esp_wifi_get_mode(&cur_mode) != ESP_OK) {
             wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
             ESP_RETURN_ON_ERROR(esp_wifi_init(&init_cfg), TAG, "esp_wifi_init failed");
-            ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "wifi storage failed");
+            ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_FLASH), TAG, "wifi storage failed");
             ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "wifi mode failed");
             ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start failed");
         }
         s_wifi_inited = true;
     }
+    return ESP_OK;
+}
+
+esp_err_t exo_gw_wifi_connect(const char *ssid, const char *password)
+{
+    if ((ssid == NULL) || (ssid[0] == '\0')) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ESP_RETURN_ON_ERROR(wifi_ensure_started(), TAG, "wifi init failed");
 
     wifi_config_t wcfg;
     memset(&wcfg, 0, sizeof(wcfg));
@@ -627,14 +654,40 @@ esp_err_t exo_gw_wifi_connect(const char *ssid, const char *password)
     (void)esp_wifi_disconnect();
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wcfg), TAG, "wifi set_config failed");
     ESP_RETURN_ON_ERROR(esp_wifi_connect(), TAG, "wifi connect failed");
-    ESP_LOGI(TAG, "Connecting Wi-Fi STA to SSID '%s'...", ssid);
+    ESP_LOGI(TAG, "Connecting Wi-Fi STA to SSID '%s' (persisted in NVS)...", ssid);
     return ESP_OK;
+}
+
+esp_err_t exo_gw_wifi_clear(void)
+{
+    ESP_RETURN_ON_ERROR(wifi_ensure_started(), TAG, "wifi init failed");
+    wifi_config_t empty_cfg;
+    memset(&empty_cfg, 0, sizeof(empty_cfg));
+    (void)esp_wifi_disconnect();
+    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &empty_cfg), TAG, "wifi clear failed");
+    s_rt.wifi_link_up = false;
+    ESP_LOGI(TAG, "Cleared persisted Wi-Fi STA credentials from NVS");
+    return ESP_OK;
+}
+
+static void wifi_autoconnect_stored_if_present(void)
+{
+    if (wifi_ensure_started() != ESP_OK) {
+        return;
+    }
+    wifi_config_t stored;
+    memset(&stored, 0, sizeof(stored));
+    if ((esp_wifi_get_config(WIFI_IF_STA, &stored) == ESP_OK) && (stored.sta.ssid[0] != '\0')) {
+        ESP_LOGI(TAG, "Auto-reconnecting persisted Wi-Fi STA '%s' from NVS...",
+                 (const char *)stored.sta.ssid);
+        (void)esp_wifi_connect();
+    }
 }
 
 static void net_backbone_task(void *pvParameters)
 {
     (void)pvParameters;
-    ESP_LOGI(TAG, "Starting Ethernet/Wi-Fi backbone (non-blocking w.r.t. Zigbee & USB2 CLI)...");
+    ESP_LOGI(TAG, "Starting Ethernet/Wi-Fi backbone (non-blocking w.r.t. Zigbee, BLE & USB2 CLI)...");
     if (example_connect() == ESP_OK) {
         ESP_LOGI(TAG, "Backbone network connected");
         if (!s_ws_started) {
@@ -643,8 +696,9 @@ static void net_backbone_task(void *pvParameters)
             }
         }
     } else {
-        ESP_LOGW(TAG, "Backbone auto-connect did not finish; use `wifi <ssid> <pass>` on USB2 console");
+        ESP_LOGW(TAG, "Ethernet/default backbone idle; checking NVS Wi-Fi STA credentials...");
     }
+    wifi_autoconnect_stored_if_present();
     vTaskDelete(NULL);
 }
 
@@ -661,24 +715,25 @@ static esp_err_t exo_init_netif_async(void)
     ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &on_wifi_event, NULL),
                         TAG, "Failed to register Wi-Fi event handler");
 
-#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE && SOC_IEEE802154_SUPPORTED
     esp_coex_wifi_i154_enable();
 #endif
 
     ESP_ERROR_CHECK(mdns_init());
-    ESP_ERROR_CHECK(mdns_hostname_set("zigbee-gw"));
-    ESP_ERROR_CHECK(mdns_instance_name_set("Zigbee 3.0 Gateway V1.2"));
+    ESP_ERROR_CHECK(mdns_hostname_set(gw_mdns_hostname()));
+    ESP_ERROR_CHECK(mdns_instance_name_set("Smart Hub V1.2"));
     {
         mdns_txt_item_t txt[] = {
             { "fw",     ESP32_ROUTER_FW_VER_STR },
-            { "xy",     "0.5" },
+            { "xy",     "0.6" },
             { "ws",     "/vitals" },
             { "hw",     ESP32_ROUTER_HW_REV_STR },
+            { "id",     gw_device_id() },
             { "serial", s_rt.persist.id.serial },
         };
-        (void)mdns_service_add("Zigbee Gateway", "_zigbee-gw", "_tcp",
+        (void)mdns_service_add("Smart Hub", "_zigbee-gw", "_tcp",
                                CONFIG_EXO_WS_SERVER_PORT, txt, sizeof(txt) / sizeof(txt[0]));
-        (void)mdns_service_add("Zigbee Gateway HTTP", "_http", "_tcp",
+        (void)mdns_service_add("Smart Hub HTTP", "_http", "_tcp",
                                CONFIG_EXO_WS_SERVER_PORT, txt, sizeof(txt) / sizeof(txt[0]));
     }
 
@@ -1242,6 +1297,9 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_timer_start_periodic(stale_timer, 1000000ULL));
 
     ESP_ERROR_CHECK(exo_board_io_start());
+    ESP_ERROR_CHECK(aws_iot_client_start());
+    ESP_ERROR_CHECK(lan_plug_client_start());
+    (void)ble_setup_gatt_start();
 
     xTaskCreate(esp_zigbee_stack_main_task, "Zigbee_main", 8192, NULL, 5, NULL);
 }

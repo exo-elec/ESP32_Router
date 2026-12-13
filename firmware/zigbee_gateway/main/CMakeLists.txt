@@ -6,6 +6,9 @@ idf_component_register(
         "exo_uart_bench.c"
         "exo_persist_nvs.c"
         "exo_board_io.c"
+        "lan_plug_client.c"
+        "aws_iot_client.c"
+        "ble_setup_gatt.c"
         "../../../00_common/dtc.c"
         "../../../00_common/debug_monitor.c"
         "../../../00_common/persist_store.c"
@@ -17,6 +20,9 @@ idf_component_register(
         "../../../20_datalink/usb_host_link.c"
         "../../../30_network/zcl_efr32.c"
         "../../../30_network/zb_mesh_registry.c"
+        "../../../40_transport/lan_plug_proto.c"
+        "../../../40_transport/aws_iot_proto.c"
+        "../../../40_transport/ble_setup_proto.c"
         "../../../60_presentation/ws_json_codec.c"
         "../../../70_application/75_core/efr32_test_harness.c"
         "../../../70_application/75_core/edge_rules.c"
@@ -36,4 +42,7 @@ idf_component_register(
         esp_timer
         driver
         console
+        mqtt
+        mbedtls
+        bt
 )

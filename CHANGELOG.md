@@ -2,6 +2,19 @@
 
 All notable EXO-ELEC changes on branch `dev/S3H2` (forked from `espressif/esp-thread-br` `main` @ `14fee1d`) are documented here.
 
+## [0.6.0] - 2026-12-13
+
+### Added
+- **OSI Layer 4 Cloud-Free Multi-Protocol LAN Wi-Fi Smart Switch/Plug Engine (`40_transport/lan_plug_proto.{h,c}`, `firmware/zigbee_gateway/main/lan_plug_client.{h,c}`):**
+  - Clean-room local wire-protocol compatibility with zero vendor SDK/app dependency: **Tuya / Smart Life** local TCP `:6668` (**v3.3** `55AA` AES-128-ECB + CRC-32, **v3.4** `55AA` 3-way session key + HMAC-SHA256, **v3.5** `6699` AES-128-GCM), **eWeLink / Sonoff** LAN `:8081` (`POST /zeroconf/switch` DIY plaintext + AES-128-CBC LAN v2), **OpenBeken / Tasmota** HTTP (`/cm?cmnd=Power`), and **Shelly Gen2/3/4** Local RPC (`/rpc/Switch.Set`).
+  - CRC-32-sealed NVS persistence (`gw_plugs`), active UDP `6666`/`6667` + mDNS `_ewelink._tcp`/`_shelly._tcp` LAN discovery, secret-safe JSON (`has_key` only, never leaks `local_key`), and virtual short addresses `0xFF01..0xFF08` so `edge_rules` dispatches Fall/Presence triggers seamlessly to **both** Zigbee 3.0 and Wi-Fi LAN smart switches/plugs.
+- **AWS IoT Core Remote Bridge & Unique Silicon Hardware Device ID (`40_transport/aws_iot_proto.{h,c}`, `firmware/zigbee_gateway/main/aws_iot_client.{h,c}`):**
+  - Derives immutable per-board `device_id` (`S3-<12-hex-eFuse-MAC>`, e.g. `S3-7C4FAD82F490`) and unique inside-room zero-DNS mDNS host (`gw-7c4fad82f490.local`, TXT `id=S3-7C4FAD82F490`).
+  - Official ESP-IDF `esp-mqtt` TLS 1.2 client (`:8883` or `:443` ALPN `x-amzn-mqtt-ca`), NVS PEM certificate storage, Device Shadow reported/delta (`$aws/things/<id>/shadow/update`), and remote command dispatch (`gw/<id>/cmd` → Zigbee & LAN Wi-Fi plugs, permit-join, LAN scan).
+- **Direct Bluetooth 5.0 LE Setup GATT on ESP32-S3 (`40_transport/ble_setup_proto.{h,c}`, `firmware/zigbee_gateway/main/ble_setup_gatt.{h,c}`):**
+  - NimBLE peripheral-only GATT server (separate from `ESP32-H2` Zigbee radio) advertising `Hub-GW-<MAC4>` (`e5000001-5333-4832-a5a5-487562536574`) for direct mobile onboarding (`wifi|...`, `aws|...`, `permit-join|...`, `lan-scan`, `lan-plug-add|...`) with live LAN IP handoff notifications.
+- **Unified Interfaces:** REST `/api/v1/{lan-plugs,lan-plugs/scan,aws,ble}`, USB2 Stream 4 TLVs `0x22..0x27`, and CLI `lan-plugs`, `lan-plug-add`, `lan-plug-cmd`, `lan-plug-del`, `lan-scan`, `aws-status`, `aws-config`, `ble-setup`.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added

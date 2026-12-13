@@ -28,7 +28,11 @@
 
 #include "10_phy/bsp_s3h2_v12.h"
 #include "20_datalink/usb_host_link.h"
+#include "40_transport/lan_plug_proto.h"
+#include "aws_iot_client.h"
+#include "ble_setup_gatt.h"
 #include "exo_board_io.h"
+#include "lan_plug_client.h"
 #include "zigbee_gateway.h"
 
 static const char *TAG = "EXO_BENCH";
@@ -311,6 +315,110 @@ static uint8_t usb_link_ctrl_cb_impl(uint8_t        cmd,
         else if (op == 2u) err = gw_rule_set_enabled(id, true);
         else if (op == 3u) err = gw_rule_set_enabled(id, false);
         return (err == ESP_OK) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BAD_ARGS;
+    }
+    case USB_CTRL_CMD_GET_LAN_PLUGS: {
+        size_t n = gw_lan_plugs_format_json((char *)reply_body, reply_cap);
+        *out_reply_len = (uint16_t)n;
+        return (n > 0u) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_SET_LAN_PLUG: {
+        if ((body == NULL) || (body_len < 3u) || (body_len >= 240u)) {
+            return HOST_CTRL_STATUS_BAD_ARGS;
+        }
+        char buf[240];
+        memcpy(buf, body, body_len);
+        buf[body_len] = '\0';
+        char *parts[10] = {0};
+        int np = 0;
+        char *p = buf;
+        while (np < 10) {
+            parts[np++] = p;
+            char *sep = strchr(p, '|');
+            if (sep == NULL) break;
+            *sep = '\0';
+            p = sep + 1;
+        }
+        if (strcmp(parts[0], "add") == 0 && np >= 3) {
+            uint8_t proto = lan_plug_proto_from_name(parts[1]);
+            uint16_t port = (np >= 4 && parts[3][0]) ? (uint16_t)atoi(parts[3]) : 0u;
+            uint8_t ep = (np >= 5 && parts[4][0]) ? (uint8_t)atoi(parts[4]) : 1u;
+            uint8_t ver = (np >= 6 && parts[5][0]) ? (uint8_t)atoi(parts[5]) : 0u;
+            const char *name = (np >= 7) ? parts[6] : "";
+            const char *dev_id = (np >= 8) ? parts[7] : "";
+            const char *lkey = (np >= 9) ? parts[8] : "";
+            uint8_t id = gw_lan_plug_add(proto, parts[2], port, ep, ver, name, dev_id, lkey);
+            if (id == 0u) return HOST_CTRL_STATUS_BAD_ARGS;
+            reply_body[0] = id;
+            *out_reply_len = 1u;
+            return HOST_CTRL_STATUS_OK;
+        }
+        if (strcmp(parts[0], "del") == 0 && np >= 2) {
+            return (gw_lan_plug_delete((uint8_t)atoi(parts[1])) == ESP_OK)
+                       ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BAD_ARGS;
+        }
+        if (strcmp(parts[0], "cmd") == 0 && np >= 3) {
+            return (gw_lan_plug_cmd((uint8_t)atoi(parts[1]), (uint8_t)atoi(parts[2])) == ESP_OK)
+                       ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BAD_ARGS;
+        }
+        return HOST_CTRL_STATUS_BAD_ARGS;
+    }
+    case USB_CTRL_CMD_LAN_PLUG_SCAN: {
+        return (gw_lan_plug_scan() == ESP_OK) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_GET_AWS: {
+        size_t n = gw_aws_format_status_json((char *)reply_body, reply_cap);
+        *out_reply_len = (uint16_t)n;
+        return (n > 0u) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_SET_AWS: {
+        if ((body == NULL) || (body_len < 4u)) {
+            return HOST_CTRL_STATUS_BAD_ARGS;
+        }
+        if (body_len >= 4u && memcmp(body, "cfg|", 4u) == 0 && body_len < 160u) {
+            char buf[160];
+            memcpy(buf, body + 4u, body_len - 4u);
+            buf[body_len - 4u] = '\0';
+            char *p1 = strchr(buf, '|');
+            uint16_t port = 8883u;
+            bool en = true;
+            if (p1 != NULL) {
+                *p1++ = '\0';
+                char *p2 = strchr(p1, '|');
+                if (p2 != NULL) {
+                    *p2++ = '\0';
+                    en = (atoi(p2) != 0);
+                }
+                if (p1[0] != '\0') port = (uint16_t)atoi(p1);
+            }
+            return (gw_aws_set_config(buf, port, en) == ESP_OK)
+                       ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BAD_ARGS;
+        }
+        if (body_len > 8u && memcmp(body, "pem|", 4u) == 0) {
+            const char *sep = (const char *)memchr(body + 4u, '|', body_len - 4u);
+            if (sep == NULL) return HOST_CTRL_STATUS_BAD_ARGS;
+            char which[8] = {0};
+            size_t wlen = (size_t)(sep - (const char *)(body + 4u));
+            if (wlen == 0u || wlen >= sizeof(which)) return HOST_CTRL_STATUS_BAD_ARGS;
+            memcpy(which, body + 4u, wlen);
+            const char *pem = sep + 1;
+            size_t plen = (size_t)((const char *)(body + body_len) - pem);
+            char *tmp = (char *)malloc(plen + 1u);
+            if (tmp == NULL) return HOST_CTRL_STATUS_BUSY;
+            memcpy(tmp, pem, plen);
+            tmp[plen] = '\0';
+            esp_err_t err = gw_aws_store_pem(which, tmp, plen);
+            free(tmp);
+            return (err == ESP_OK) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BAD_ARGS;
+        }
+        return HOST_CTRL_STATUS_BAD_ARGS;
+    }
+    case USB_CTRL_CMD_BLE_SETUP: {
+        if ((body != NULL) && (body_len >= 1u)) {
+            (void)gw_ble_setup_set_advertising(body[0] != 0u);
+        }
+        size_t n = gw_ble_setup_format_json((char *)reply_body, reply_cap);
+        *out_reply_len = (uint16_t)n;
+        return (n > 0u) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
     }
     default:
         return HOST_CTRL_STATUS_UNKNOWN_CMD;
@@ -638,7 +746,16 @@ static int cmd_wifi(int argc, char **argv)
     }
     const char *pass = (argc >= 3) ? argv[2] : "";
     esp_err_t err = exo_gw_wifi_connect(argv[1], pass);
-    printf("wifi connect '%s' -> %s\n", argv[1], esp_err_to_name(err));
+    printf("wifi connect '%s' (NVS persisted) -> %s\n", argv[1], esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
+static int cmd_wifi_clear(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    esp_err_t err = exo_gw_wifi_clear();
+    printf("wifi-clear -> %s\n", esp_err_to_name(err));
     return (err == ESP_OK) ? 0 : 1;
 }
 
@@ -987,6 +1104,115 @@ static int cmd_rule_del(int argc, char **argv)
     return (err == ESP_OK) ? 0 : 1;
 }
 
+static int cmd_lan_plugs(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    char buf[2048];
+    size_t n = gw_lan_plugs_format_json(buf, sizeof(buf));
+    if (n == 0u) {
+        printf("{\"error\":\"lan_plugs_overflow\"}\n");
+        return 1;
+    }
+    printf("%s\n", buf);
+    return 0;
+}
+
+static int cmd_lan_plug_add(int argc, char **argv)
+{
+    if (argc < 3) {
+        printf("Usage: lan-plug-add <tasmota|shelly|ewelink|tuya> <ip> [port] [ep] [ver] [name] [dev_id] [key]\n");
+        return 1;
+    }
+    uint8_t proto = lan_plug_proto_from_name(argv[1]);
+    uint16_t port = (argc >= 4) ? (uint16_t)atoi(argv[3]) : 0u;
+    uint8_t ep    = (argc >= 5) ? (uint8_t)atoi(argv[4]) : 1u;
+    uint8_t ver   = (argc >= 6) ? (uint8_t)atoi(argv[5]) : 0u;
+    const char *name = (argc >= 7) ? argv[6] : "";
+    const char *dev  = (argc >= 8) ? argv[7] : "";
+    const char *lkey = (argc >= 9) ? argv[8] : "";
+    uint8_t id = gw_lan_plug_add(proto, argv[2], port, ep, ver, name, dev, lkey);
+    printf("lan-plug-add id=%u virt_short=0x%04x\n",
+           (unsigned)id, (unsigned)lan_plug_slot_to_virt_short(id));
+    return (id > 0u) ? 0 : 1;
+}
+
+static int cmd_lan_plug_cmd(int argc, char **argv)
+{
+    if (argc < 3) {
+        printf("Usage: lan-plug-cmd <id> <off|on|toggle>\n");
+        return 1;
+    }
+    uint8_t id = (uint8_t)atoi(argv[1]);
+    uint8_t act = (strcmp(argv[2], "off") == 0 || strcmp(argv[2], "0") == 0) ? 0u :
+                  (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "1") == 0) ? 1u : 2u;
+    esp_err_t err = gw_lan_plug_cmd(id, act);
+    printf("lan-plug-cmd %u %s -> %s\n", (unsigned)id, argv[2], esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
+static int cmd_lan_plug_del(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: lan-plug-del <id>\n");
+        return 1;
+    }
+    esp_err_t err = gw_lan_plug_delete((uint8_t)atoi(argv[1]));
+    printf("lan-plug-del %s -> %s\n", argv[1], esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
+static int cmd_lan_scan(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    esp_err_t err = gw_lan_plug_scan();
+    printf("lan-scan -> %s\n", esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
+static int cmd_aws_status(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    char buf[512];
+    if (gw_aws_format_status_json(buf, sizeof(buf)) > 0u) {
+        printf("%s\n", buf);
+        return 0;
+    }
+    return 1;
+}
+
+static int cmd_aws_config(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: aws-config <endpoint> [port=8883|443] [en=1|0]\n");
+        return 1;
+    }
+    uint16_t port = (argc >= 3) ? (uint16_t)atoi(argv[2]) : 8883u;
+    bool en = (argc >= 4) ? (atoi(argv[3]) != 0) : true;
+    esp_err_t err = gw_aws_set_config(argv[1], port, en);
+    printf("aws-config %s:%u en=%u -> %s\n", argv[1], (unsigned)port, en ? 1u : 0u, esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
+static int cmd_ble_setup(int argc, char **argv)
+{
+    if (argc >= 2) {
+        if (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "1") == 0) {
+            (void)gw_ble_setup_set_advertising(true);
+        } else if (strcmp(argv[1], "off") == 0 || strcmp(argv[1], "0") == 0) {
+            (void)gw_ble_setup_set_advertising(false);
+        }
+    }
+    char buf[384];
+    if (gw_ble_setup_format_json(buf, sizeof(buf)) > 0u) {
+        printf("%s\n", buf);
+        return 0;
+    }
+    return 1;
+}
+
 static void register_console_commands(void)
 {
     const esp_console_cmd_t cmds[] = {
@@ -1002,7 +1228,8 @@ static void register_console_commands(void)
         { .command = "persist-save", .help = "Checkpoint all A/B NVS records",        .func = &cmd_persist_save },
         { .command = "reboot",       .help = "Mark clean shutdown & reboot ESP32-S3", .func = &cmd_reboot },
         { .command = "net-status",   .help = "Show Ethernet/Wi-Fi IPv4 addresses",    .func = &cmd_net_status },
-        { .command = "wifi",         .help = "Connect Wi-Fi STA: wifi <ssid> [pass]", .func = &cmd_wifi },
+        { .command = "wifi",         .help = "Connect & save Wi-Fi STA: wifi <ssid> [pass]", .func = &cmd_wifi },
+        { .command = "wifi-clear",   .help = "Erase saved Wi-Fi STA credentials from NVS",   .func = &cmd_wifi_clear },
         { .command = "permit-join",  .help = "Open Zigbee join window [seconds]",     .func = &cmd_permit_join },
         { .command = "test-start",   .help = "Start EFR32 bench test [rf|hil]",       .func = &cmd_test_start },
         { .command = "test-report",  .help = "Print 7-gate EFR32 test JSON verdict",  .func = &cmd_test_report },
@@ -1018,6 +1245,14 @@ static void register_console_commands(void)
         { .command = "rules",        .help = "Print deterministic local edge automation rules JSON",   .func = &cmd_rules },
         { .command = "rule-add",     .help = "Add local rule: rule-add <trig> <addr> <ep> <act> [cd]", .func = &cmd_rule_add },
         { .command = "rule-del",     .help = "Delete local edge rule: rule-del <id>",                  .func = &cmd_rule_del },
+        { .command = "lan-plugs",    .help = "List configured & discovered LAN Wi-Fi smart plugs",     .func = &cmd_lan_plugs },
+        { .command = "lan-plug-add", .help = "Add LAN plug: lan-plug-add <proto> <ip> [port ep ver name id key]", .func = &cmd_lan_plug_add },
+        { .command = "lan-plug-cmd", .help = "Control LAN plug: lan-plug-cmd <id> <on|off|toggle>",    .func = &cmd_lan_plug_cmd },
+        { .command = "lan-plug-del", .help = "Delete LAN plug: lan-plug-del <id>",                     .func = &cmd_lan_plug_del },
+        { .command = "lan-scan",     .help = "Discover Tuya UDP 6666/6667 & mDNS eWeLink/Shelly plugs",.func = &cmd_lan_scan },
+        { .command = "aws-status",   .help = "Print unique Device ID, mDNS & AWS IoT Core status JSON",.func = &cmd_aws_status },
+        { .command = "aws-config",   .help = "Configure AWS IoT: aws-config <endpoint> [port] [0|1]",  .func = &cmd_aws_config },
+        { .command = "ble-setup",    .help = "Direct BLE setup status/toggle: ble-setup [on|off]",     .func = &cmd_ble_setup },
     };
     for (size_t i = 0; i < (sizeof(cmds) / sizeof(cmds[0])); i++) {
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmds[i]));

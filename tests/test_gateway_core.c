@@ -27,6 +27,9 @@
 #include "20_datalink/usb_host_link.h"
 #include "30_network/zb_mesh_registry.h"
 #include "30_network/zcl_efr32.h"
+#include "40_transport/aws_iot_proto.h"
+#include "40_transport/ble_setup_proto.h"
+#include "40_transport/lan_plug_proto.h"
 #include "60_presentation/ws_json_codec.h"
 #include "70_application/75_core/edge_rules.h"
 #include "70_application/75_core/efr32_test_harness.h"
@@ -1282,6 +1285,160 @@ static int test_zb_mesh_and_edge_rules(void)
     return 0;
 }
 
+static int test_lan_plug_aws_and_ble_setup(void)
+{
+    lan_plug_registry_t reg;
+    lan_plug_persist_blob_t blob;
+    const lan_plug_entry_t *e;
+    uint8_t id_tuya, id_ew, id_tasm, id_sh;
+    char buf[2048];
+    uint8_t pad[64];
+    uint8_t frame[256];
+    uint8_t fake_hmac[32];
+    uint8_t fake_iv[12];
+    uint8_t fake_tag[16];
+    uint8_t payload[16];
+    tuya_55aa_parsed_t p55;
+    tuya_6699_parsed_t p66;
+    aws_iot_state_t aws;
+    aws_iot_cmd_t acmd;
+    ble_setup_cmd_t bcmd;
+    static const uint8_t mac6[6] = { 0x7Cu, 0x4Fu, 0xADu, 0x82u, 0xF4u, 0x90u };
+    size_t n;
+
+    /* 1. LAN Wi-Fi smart plug registry, IPv4 validation, virtual short addresses, secret redaction */
+    lan_plug_registry_init(&reg);
+    CHECK(lan_plug_validate_ipv4("192.168.1.45") == 1);
+    CHECK(lan_plug_validate_ipv4("192.168.1.999") == 0);
+    CHECK(lan_plug_validate_ipv4("192.168.1.1\r\nX") == 0);
+    CHECK(lan_plug_add(&reg, LAN_PLUG_PROTO_TUYA, "bad.ip", 6668u, 1u, TUYA_VER_34, "Bad", "d1", "0123456789abcdef") == 0u);
+
+    id_tuya = lan_plug_add(&reg, LAN_PLUG_PROTO_TUYA, "192.168.1.60", 0u, 1u, TUYA_VER_35, "Bed-Tuya", "eb123456", "SUPERSECRETKEY16");
+    id_ew   = lan_plug_add(&reg, LAN_PLUG_PROTO_EWELINK, "192.168.1.61", 0u, 1u, 0u, "Lamp-eWe", "1000abcdef", "");
+    id_tasm = lan_plug_add(&reg, LAN_PLUG_PROTO_TASMOTA, "192.168.1.62", 0u, 2u, 0u, "Fan-OBK", "", "");
+    id_sh   = lan_plug_add(&reg, LAN_PLUG_PROTO_SHELLY, "192.168.1.63", 0u, 1u, 0u, "AC-Shelly", "", "");
+    CHECK((id_tuya == 1u) && (id_ew == 2u) && (id_tasm == 3u) && (id_sh == 4u));
+    CHECK(lan_plug_slot_to_virt_short(1u) == 0xFF01u);
+    CHECK(lan_plug_virt_short_to_slot(0xFF01u) == 1u);
+    CHECK(lan_plug_virt_short_to_slot(0x5678u) == 0u);
+
+    /* JSON serializer MUST NEVER leak local_key in plaintext */
+    lan_plug_record_result(&reg, id_tuya, 1u, LAN_PLUG_PWR_ON, 12u, 0, 5000UL);
+    lan_plug_begin_scan(&reg, 5100UL);
+    CHECK(lan_plug_upsert_discovered(&reg, LAN_PLUG_PROTO_TUYA, "192.168.1.77", 6668u, TUYA_VER_34, "bf9988", "Tuya-UDP", 5200UL) == 0);
+    n = lan_plug_format_json(&reg, 6200UL, buf, sizeof(buf));
+    CHECK(n > 0u);
+    CHECK(strstr(buf, "\"has_key\":true") != NULL);
+    CHECK(strstr(buf, "SUPERSECRETKEY16") == NULL);
+    CHECK(strstr(buf, "\"virt_short\":\"0xFF01\"") != NULL);
+    CHECK(strstr(buf, "\"dev_id\":\"bf9988\"") != NULL);
+
+    /* Persist CRC-32 export/import and tamper detection */
+    lan_plug_export_persist(&reg, &blob);
+    lan_plug_registry_init(&reg);
+    CHECK(lan_plug_import_persist(&reg, &blob) == 0);
+    CHECK(strcmp(lan_plug_get(&reg, 1u)->ip, "192.168.1.60") == 0);
+    blob.slots[0].port = 9999u; /* tamper */
+    CHECK(lan_plug_import_persist(&reg, &blob) != 0);
+
+    /* HTTP request codecs (OpenBeken/Tasmota, Shelly Gen2+, eWeLink DIY & LAN v2) */
+    e = lan_plug_get(&reg, id_tasm);
+    CHECK(lan_plug_build_tasmota_http(e, LAN_PLUG_ACT_ON, buf, sizeof(buf)) > 0u);
+    CHECK(strstr(buf, "GET /cm?cmnd=Power2%20ON HTTP/1.1") != NULL);
+    e = lan_plug_get(&reg, id_sh);
+    CHECK(lan_plug_build_shelly_http(e, LAN_PLUG_ACT_OFF, buf, sizeof(buf)) > 0u);
+    CHECK(strstr(buf, "GET /rpc/Switch.Set?id=0&on=false") != NULL);
+    e = lan_plug_get(&reg, id_ew);
+    CHECK(lan_plug_build_ewelink_http(e, LAN_PLUG_ACT_ON, NULL, NULL, buf, sizeof(buf)) > 0u);
+    CHECK(strstr(buf, "POST /zeroconf/switch") != NULL && strstr(buf, "\"switch\":\"on\"") != NULL);
+    CHECK(lan_plug_build_ewelink_http(e, LAN_PLUG_ACT_ON, "aXYxMjM=", "Y3QxMjM=", buf, sizeof(buf)) > 0u);
+    CHECK(strstr(buf, "\"encrypt\":true") != NULL);
+
+    /* Tuya PKCS#7, DP JSON, 55AA CRC-32 & HMAC-32, and 6699 AES-GCM framing */
+    memset(payload, 0x41, 10u);
+    n = lan_plug_pkcs7_pad(payload, 10u, pad, sizeof(pad));
+    CHECK((n == 16u) && (lan_plug_pkcs7_unpad(pad, n) == 10u));
+    pad[14] = 0x00u; /* inner padding byte mismatch (valid pad value 0x06 at tail) */
+    CHECK(lan_plug_pkcs7_unpad(pad, n) == 0u);
+    pad[15] = 0x99u;
+    CHECK(lan_plug_pkcs7_unpad(pad, n) == 0u);
+
+    e = lan_plug_get(&reg, id_tuya);
+    CHECK(lan_plug_tuya_build_dp_json(e, 1u, 1797160000UL, buf, sizeof(buf)) > 0u);
+    CHECK(strstr(buf, "\"protocol\":5") != NULL && strstr(buf, "\"1\":true") != NULL);
+
+    memset(payload, 0, sizeof(payload));
+    payload[4] = 0x77u;
+    n = lan_plug_tuya_build_55aa_frame(42UL, TUYA_CMD_CONTROL, payload, 8u, NULL, frame, sizeof(frame));
+    CHECK((n == 32u) && (lan_plug_tuya_parse_55aa_frame(frame, n, 0u, &p55) == 0));
+    CHECK((p55.seq == 42UL) && (p55.cmd == TUYA_CMD_CONTROL) && (p55.retcode == 0u) && (p55.payload_len == 4u));
+    frame[20] ^= 0xFFu; /* corrupt CRC-32 */
+    CHECK(lan_plug_tuya_parse_55aa_frame(frame, n, 0u, &p55) != 0);
+
+    memset(fake_hmac, 0xAB, sizeof(fake_hmac));
+    n = lan_plug_tuya_build_55aa_frame(7UL, TUYA_CMD_CONTROL_NEW, payload, 8u, fake_hmac, frame, sizeof(frame));
+    CHECK((n == 60u) && (lan_plug_tuya_parse_55aa_frame(frame, n, 1u, &p55) == 0));
+
+    memset(fake_iv, 0x11, sizeof(fake_iv));
+    memset(fake_tag, 0x22, sizeof(fake_tag));
+    n = lan_plug_tuya_build_6699_frame(9UL, TUYA_CMD_CONTROL_NEW, fake_iv, payload, 12u, fake_tag, frame, sizeof(frame));
+    CHECK((n == 62u) && (lan_plug_tuya_parse_6699_frame(frame, n, &p66) == 0));
+    CHECK((p66.seq == 9UL) && (p66.aad_len == 14u) && (p66.ct_len == 12u));
+    frame[n - 1u] ^= 0x01u; /* bad suffix */
+    CHECK(lan_plug_tuya_parse_6699_frame(frame, n, &p66) != 0);
+
+    CHECK(lan_plug_delete(&reg, id_sh) == 0);
+
+    /* 2. Unique silicon Device ID, mDNS hostname & AWS IoT Core protocol */
+    CHECK(aws_iot_format_device_id(mac6, buf, sizeof(buf)) == 15u);
+    CHECK(strcmp(buf, "S3-7C4FAD82F490") == 0);
+    aws_iot_state_init(&aws, buf);
+    CHECK(aws_iot_format_mdns_host(mac6, buf, sizeof(buf)) == 15u);
+    CHECK(strcmp(buf, "gw-7c4fad82f490") == 0);
+
+    CHECK(aws_iot_validate_endpoint("abc123-ats.iot.ap-southeast-1.amazonaws.com") == 1);
+    CHECK(aws_iot_validate_endpoint("bad host\n") == 0);
+    CHECK(aws_iot_set_config(&aws, "bad host\n", 8883u, 1u) != 0);
+    CHECK(aws_iot_set_config(&aws, "abc123-ats.iot.ap-southeast-1.amazonaws.com", 8883u, 1u) == 0);
+    CHECK(aws_iot_is_provisioned(&aws) == 0); /* certs not yet loaded */
+    aws.has_root_ca = 1u;
+    aws.has_client_cert = 1u;
+    aws.has_private_key = 1u;
+    CHECK(aws_iot_is_provisioned(&aws) == 1);
+
+    CHECK(aws_iot_topic_shadow_update(&aws, buf, sizeof(buf)) > 0u);
+    CHECK(strcmp(buf, "$aws/things/S3-7C4FAD82F490/shadow/update") == 0);
+    CHECK(aws_iot_topic_cmd(&aws, buf, sizeof(buf)) > 0u);
+    CHECK(strcmp(buf, "gw/S3-7C4FAD82F490/cmd") == 0);
+
+    CHECK(aws_iot_parse_command("gw/S3-7C4FAD82F490/cmd",
+                                "{\"cmd\":\"lan_plug\",\"id\":2,\"act\":1,\"req_id\":\"r9\"}", 51u, &acmd) == 0);
+    CHECK((acmd.type == AWS_CMD_LAN_PLUG) && (acmd.slot_id == 2u) && (acmd.action == 1u) && (strcmp(acmd.req_id, "r9") == 0));
+    CHECK(aws_iot_parse_command("$aws/things/S3-7C4FAD82F490/shadow/update/delta",
+                                "{\"state\":{\"lan_plug_3\":false}}", 31u, &acmd) == 0);
+    CHECK((acmd.type == AWS_CMD_SHADOW_DELTA_LAN) && (acmd.slot_id == 3u) && (acmd.action == 0u));
+
+    CHECK(aws_iot_format_shadow_reported(&aws, "0.6.0", 1u, 645u, 140u, 0u, 0u, 2u, 0x03u, 0x01u, buf, sizeof(buf)) > 0u);
+    CHECK(strstr(buf, "\"device_id\":\"S3-7C4FAD82F490\"") != NULL && strstr(buf, "\"lan_plug_1\":true") != NULL);
+    CHECK(aws_iot_format_status_json(&aws, "gw-7c4fad82f490", buf, sizeof(buf)) > 0u);
+    CHECK(strstr(buf, "\"mdns_host\":\"gw-7c4fad82f490.local\"") != NULL);
+
+    /* 3. Direct BLE Setup GATT parser & adv name */
+    CHECK(ble_setup_format_adv_name(mac6, buf, sizeof(buf)) == 11u);
+    CHECK(strcmp(buf, "Hub-GW-F490") == 0);
+    CHECK(ble_setup_parse_cmd("wifi|MyHomeWiFi|SecretPass", 26u, &bcmd) == 0);
+    CHECK((bcmd.op == BLE_SETUP_OP_WIFI) && (strcmp(bcmd.arg1, "MyHomeWiFi") == 0) && (strcmp(bcmd.arg2, "SecretPass") == 0));
+    CHECK(ble_setup_parse_cmd("lan-plug-add|tuya|192.168.1.55|6668|1|34|Lamp|dev1|key16", 57u, &bcmd) == 0);
+    CHECK((bcmd.op == BLE_SETUP_OP_LAN_PLUG_ADD) && (bcmd.proto == LAN_PLUG_PROTO_TUYA) && (bcmd.ver == 34u));
+    CHECK(ble_setup_parse_cmd("lan-plug-add|bogus|192.168.1.55", 31u, &bcmd) != 0);
+    CHECK(ble_setup_parse_cmd("invalid_op", 10u, &bcmd) != 0);
+    CHECK(ble_setup_format_info_json("S3-7C4FAD82F490", "Hub-GW-F490", "gw-7c4fad82f490",
+                                     "0.6.0", "192.168.1.20", 8765u, 1u, 0u, 0u, 1u, 0u, 0x6C4Du, 13u, buf, sizeof(buf)) > 0u);
+    CHECK(strstr(buf, "\"adv_name\":\"Hub-GW-F490\"") != NULL);
+
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if ((argc == 3) && (strcmp(argv[1], "--verify-sync-golden") == 0)) {
@@ -1308,7 +1465,8 @@ int main(int argc, char **argv)
     CHECK(test_usb_host_link_and_flutter_cmds() == 0);
     CHECK(test_zcl_exo_mfg_and_ext_fail_closed() == 0);
     CHECK(test_zb_mesh_and_edge_rules() == 0);
+    CHECK(test_lan_plug_aws_and_ble_setup() == 0);
 
-    printf("PASS: test_gateway_core (BSP V1.2, UART mux, ZCL EP1-6 + 0xFC00, Mesh/RTT, Edge Rules, WS JSON, HIL, DTC/Persist, USB host_frame)\n");
+    printf("PASS: test_gateway_core (BSP V1.2, UART mux, ZCL EP1-6 + 0xFC00, Mesh/RTT, Edge Rules, LAN Plugs, AWS IoT, BLE Setup, WS JSON, HIL, DTC/Persist, USB host_frame)\n");
     return 0;
 }

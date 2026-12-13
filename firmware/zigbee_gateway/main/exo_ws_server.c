@@ -22,6 +22,9 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 
+#include "aws_iot_client.h"
+#include "ble_setup_gatt.h"
+#include "lan_plug_client.h"
 #include "zigbee_gateway.h"
 
 static const char *TAG = "WS_SERVER";
@@ -297,16 +300,21 @@ static esp_err_t api_status_handler(httpd_req_t *req)
     }
 
     snprintf(buf, sizeof(buf),
-             "{\"fw\":\"%s\",\"branch\":\"%s\",\"board\":\"%s\",\"zigbee_formed\":%s,"
-             "\"pan_id\":%u,\"channel\":%u,\"zcl_reports_ok\":%lu,\"ep_seen_mask\":%u}",
+             "{\"fw\":\"%s\",\"device_id\":\"%s\",\"mdns_host\":\"%s.local\","
+             "\"branch\":\"%s\",\"board\":\"%s\",\"zigbee_formed\":%s,"
+             "\"pan_id\":%u,\"channel\":%u,\"zcl_reports_ok\":%lu,\"ep_seen_mask\":%u,"
+             "\"aws_connected\":%s}",
              ESP32_ROUTER_FW_VER_STR,
+             gw_device_id(),
+             gw_mdns_hostname(),
              ESP32_ROUTER_BRANCH_NAME,
              ESP32_ROUTER_BOARD_NAME,
              formed ? "true" : "false",
              (unsigned)pan_id,
              (unsigned)channel,
              (unsigned long)reports_ok,
-             (unsigned)ep_mask);
+             (unsigned)ep_mask,
+             gw_aws_is_connected() ? "true" : "false");
 
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, buf);
@@ -505,6 +513,119 @@ static esp_err_t api_rules_post_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"bad_args\"}");
 }
 
+static esp_err_t api_lan_plugs_get_handler(httpd_req_t *req)
+{
+    char buf[EXO_WS_MAX_TX_FRAME];
+    size_t len = gw_lan_plugs_format_json(buf, sizeof(buf));
+    if (len == 0u) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, buf, (ssize_t)len);
+}
+
+static esp_err_t api_lan_plugs_post_handler(httpd_req_t *req)
+{
+    char qbuf[256];
+    char op[16] = {0};
+    char vbuf[40] = {0};
+    httpd_resp_set_type(req, "application/json");
+    if ((httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) != ESP_OK) ||
+        (httpd_query_key_value(qbuf, "op", op, sizeof(op)) != ESP_OK)) {
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"missing_op\"}");
+    }
+    if (strcmp(op, "add") == 0) {
+        char proto_s[16] = {0}, ip[20] = {0}, name[24] = {0}, dev_id[32] = {0}, lkey[36] = {0};
+        uint16_t port = 0u;
+        uint8_t ep = 1u, ver = 0u;
+        (void)httpd_query_key_value(qbuf, "proto", proto_s, sizeof(proto_s));
+        (void)httpd_query_key_value(qbuf, "ip", ip, sizeof(ip));
+        if (httpd_query_key_value(qbuf, "port", vbuf, sizeof(vbuf)) == ESP_OK) port = (uint16_t)atoi(vbuf);
+        if (httpd_query_key_value(qbuf, "ep", vbuf, sizeof(vbuf)) == ESP_OK) ep = (uint8_t)atoi(vbuf);
+        if (httpd_query_key_value(qbuf, "ver", vbuf, sizeof(vbuf)) == ESP_OK) ver = (uint8_t)atoi(vbuf);
+        (void)httpd_query_key_value(qbuf, "name", name, sizeof(name));
+        (void)httpd_query_key_value(qbuf, "dev_id", dev_id, sizeof(dev_id));
+        (void)httpd_query_key_value(qbuf, "key", lkey, sizeof(lkey));
+        uint8_t id = gw_lan_plug_add(lan_plug_proto_from_name(proto_s), ip, port, ep, ver, name, dev_id, lkey);
+        char resp[64];
+        snprintf(resp, sizeof(resp), "{\"ok\":%s,\"id\":%u}", (id > 0u) ? "true" : "false", (unsigned)id);
+        return httpd_resp_sendstr(req, resp);
+    }
+    if (strcmp(op, "cmd") == 0 && httpd_query_key_value(qbuf, "id", vbuf, sizeof(vbuf)) == ESP_OK) {
+        uint8_t id = (uint8_t)atoi(vbuf);
+        uint8_t act = 2u;
+        if (httpd_query_key_value(qbuf, "act", vbuf, sizeof(vbuf)) == ESP_OK) act = (uint8_t)atoi(vbuf);
+        esp_err_t err = gw_lan_plug_cmd(id, act);
+        return httpd_resp_sendstr(req, (err == ESP_OK) ? "{\"ok\":true}" : "{\"ok\":false}");
+    }
+    if (strcmp(op, "del") == 0 && httpd_query_key_value(qbuf, "id", vbuf, sizeof(vbuf)) == ESP_OK) {
+        esp_err_t err = gw_lan_plug_delete((uint8_t)atoi(vbuf));
+        return httpd_resp_sendstr(req, (err == ESP_OK) ? "{\"ok\":true}" : "{\"ok\":false}");
+    }
+    return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"bad_args\"}");
+}
+
+static esp_err_t api_lan_plugs_scan_handler(httpd_req_t *req)
+{
+    esp_err_t err = gw_lan_plug_scan();
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, (err == ESP_OK) ? "{\"ok\":true}" : "{\"ok\":false}");
+}
+
+static esp_err_t api_aws_get_handler(httpd_req_t *req)
+{
+    char buf[512];
+    size_t len = gw_aws_format_status_json(buf, sizeof(buf));
+    if (len == 0u) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, buf, (ssize_t)len);
+}
+
+static esp_err_t api_aws_post_handler(httpd_req_t *req)
+{
+    char qbuf[200];
+    char ep[96] = {0};
+    char vbuf[16] = {0};
+    uint16_t port = 8883u;
+    bool en = true;
+    httpd_resp_set_type(req, "application/json");
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) != ESP_OK) {
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"missing_query\"}");
+    }
+    (void)httpd_query_key_value(qbuf, "endpoint", ep, sizeof(ep));
+    if (httpd_query_key_value(qbuf, "port", vbuf, sizeof(vbuf)) == ESP_OK) port = (uint16_t)atoi(vbuf);
+    if (httpd_query_key_value(qbuf, "en", vbuf, sizeof(vbuf)) == ESP_OK) en = (atoi(vbuf) != 0);
+    esp_err_t err = gw_aws_set_config(ep, port, en);
+    return httpd_resp_sendstr(req, (err == ESP_OK) ? "{\"ok\":true}" : "{\"ok\":false}");
+}
+
+static esp_err_t api_ble_get_handler(httpd_req_t *req)
+{
+    char buf[384];
+    size_t len = gw_ble_setup_format_json(buf, sizeof(buf));
+    if (len == 0u) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, buf, (ssize_t)len);
+}
+
+static esp_err_t api_ble_post_handler(httpd_req_t *req)
+{
+    char qbuf[64];
+    char vbuf[16] = {0};
+    bool en = true;
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK &&
+        httpd_query_key_value(qbuf, "adv", vbuf, sizeof(vbuf)) == ESP_OK) {
+        en = (atoi(vbuf) != 0);
+    }
+    esp_err_t err = gw_ble_setup_set_advertising(en);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, (err == ESP_OK) ? "{\"ok\":true}" : "{\"ok\":false}");
+}
+
 esp_err_t exo_ws_server_start(uint16_t port)
 {
     if (s_server != NULL) {
@@ -517,7 +638,7 @@ esp_err_t exo_ws_server_start(uint16_t port)
     cfg.close_fn = on_close_fd;
     cfg.max_open_sockets = 10;
     cfg.lru_purge_enable = true;
-    cfg.max_uri_handlers = 16;
+    cfg.max_uri_handlers = 24;
     cfg.stack_size = 8192;
 
     esp_err_t err = httpd_start(&s_server, &cfg);
@@ -599,6 +720,41 @@ esp_err_t exo_ws_server_start(uint16_t port)
         .method = HTTP_POST,
         .handler = api_rules_post_handler,
     };
+    static const httpd_uri_t uri_lan_plugs_get = {
+        .uri = "/api/v1/lan-plugs",
+        .method = HTTP_GET,
+        .handler = api_lan_plugs_get_handler,
+    };
+    static const httpd_uri_t uri_lan_plugs_post = {
+        .uri = "/api/v1/lan-plugs",
+        .method = HTTP_POST,
+        .handler = api_lan_plugs_post_handler,
+    };
+    static const httpd_uri_t uri_lan_plugs_scan = {
+        .uri = "/api/v1/lan-plugs/scan",
+        .method = HTTP_POST,
+        .handler = api_lan_plugs_scan_handler,
+    };
+    static const httpd_uri_t uri_aws_get = {
+        .uri = "/api/v1/aws",
+        .method = HTTP_GET,
+        .handler = api_aws_get_handler,
+    };
+    static const httpd_uri_t uri_aws_post = {
+        .uri = "/api/v1/aws",
+        .method = HTTP_POST,
+        .handler = api_aws_post_handler,
+    };
+    static const httpd_uri_t uri_ble_get = {
+        .uri = "/api/v1/ble",
+        .method = HTTP_GET,
+        .handler = api_ble_get_handler,
+    };
+    static const httpd_uri_t uri_ble_post = {
+        .uri = "/api/v1/ble",
+        .method = HTTP_POST,
+        .handler = api_ble_post_handler,
+    };
 
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_ws));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_status));
@@ -614,6 +770,13 @@ esp_err_t exo_ws_server_start(uint16_t port)
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_mesh_scan));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_rules_get));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_rules_post));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_lan_plugs_get));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_lan_plugs_post));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_lan_plugs_scan));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_aws_get));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_aws_post));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_ble_get));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_ble_post));
 
     if (s_ping_timer == NULL) {
         const esp_timer_create_args_t pt_args = {

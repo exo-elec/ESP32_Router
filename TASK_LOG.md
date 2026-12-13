@@ -85,3 +85,18 @@
   - `python3 tools/run_checks.py`: **ALL PASSED (`30` OSI files, `32/32` mutants killed, `ESP32_HOST x.y=0.5` matched)**.
   - `idf.py build`: `exo_zigbee_gateway.bin` = `0x12e2e0` B (**53% free**).
   - Live `COM12`: `fw=0.5.0`, `boot=#7`, `upgrades=3`, Coordinator IEEE `1051dbfffe672ac9` in mesh roster, live `mesh-scan` OK, live local rule #1 (`FALL_ALERT → 0x5678 PLUG_ON`) fired (`fire_count=1`), `e2e_zcl_to_ws_us=379 µs`, live `ESP32_HOST v0.5.0` zero-click Windows GUI auto-connect in **`0.34 s`** (`0` CRC errors / `0` seq gaps).
+
+## 2026-12-13 — Local Wi-Fi Smart Plugs (Tuya/eWeLink/OpenBeken/Shelly), AWS IoT Device ID, Zero-DNS mDNS & Direct BLE 5.0 Setup + NVS Wi-Fi (`v0.6.0`)
+
+- **Portable Strict-C89 OSI Layer 4 (`40_transport/`, Zero `exo` Prefix):**
+  - `40_transport/lan_plug_proto.{h,c}`: Clean-room cloud-free wire codecs for **Tuya Local (`:6668` v3.3/3.4/3.5 `55AA`/`6699`)**, **eWeLink/Sonoff (`:8081` DIY plaintext & LAN v2 AES-CBC)**, **OpenBeken/Tasmota (`:80`)**, and **Shelly Gen2/3/4 (`:80` RPC)**, CRC-32 NVS blob, secret-redacted JSON (`has_key` only), and unified `0xFF01..0xFF08` virtual shorts for `edge_rules`.
+  - `40_transport/aws_iot_proto.{h,c}`: Silicon eFuse MAC unique hardware identity (`S3-XXXXXXXXXXXX` AWS Thing Name + `gw-xxxxxxxxxxxx` zero-DNS mDNS hostname), AWS IoT Shadow reported/delta & remote command dispatch.
+  - `40_transport/ble_setup_proto.{h,c}`: Direct BLE 5.0 Setup GATT (`Hub-GW-<MAC4>`, UUID `e5000001-5333-4832-a5a5-487562536574`) pipe command parser (`wifi`, `aws`, `permit-join`, `lan-scan`, `lan-plug-add`, `status`) and info JSON formatter.
+- **ESP32-S3 Drivers, Locked Zero-Time-Slicing Architecture & Persistent NVS Wi-Fi (`firmware/zigbee_gateway/`):**
+  - Added `lan_plug_client.{h,c}` (hardware `mbedtls` AES/HMAC + UDP `6666/6667` & mDNS `_ewelink`/`_shelly` scan + NVS persistence), `aws_iot_client.{h,c}` (`esp-mqtt` TLS `:8883`/`:443` ALPN), and `ble_setup_gatt.{h,c}` (NimBLE peripheral-only).
+  - Upgraded `exo_gw_wifi_connect()` to `WIFI_STORAGE_FLASH` with non-blocking boot auto-reconnect from NVS + `wifi-clear` CLI so Wi-Fi credentials transferred over Direct BLE survive reboot while `ESP32-H2` remains **100% dedicated Zigbee 3.0** (zero time-slicing).
+  - Added USB2 TLVs `0x22..0x27`, REST `/api/v1/{lan-plugs,lan-plugs/scan,aws,ble}`, and architecture doc [`docs/architecture/WIFI-SMART-PLUG-LOCAL.md`](docs/architecture/WIFI-SMART-PLUG-LOCAL.md).
+- **Verification & Live `COM12` Proof (`v0.6.0` flashed without erase via USB2):**
+  - `python3 tools/run_checks.py`: **ALL PASSED (`36` OSI files, `17 .c` + `19 .h` strict C89, `40/40` mutants killed, `0` survivors, `ESP32_HOST x.y=0.6` matched)**.
+  - `idf.py build`: `exo_zigbee_gateway.bin` = **`0x17ce20` B (40% free)** with NimBLE + AWS MQTT + LAN Plugs + Zigbee + W5500 + NVS Wi-Fi.
+  - Live `COM12` (`S3-7C4FAD82F490`, `boot=#9`, `upgrades=4`): `fw=0.6.0`, `adv_name="Hub-GW-F490"`, `ble_adv=true`, `mdns_host="gw-7c4fad82f490.local"`, `zb_pan="0x6C4D"`, `zb_ch=13`, live Tuya v3.4 (`0xFF01`) + eWeLink (`0xFF02`) NVS add & Fall Alert rule fire (`fire_count=1`, zero secret leak), `wifi-clear` → `ESP_OK`, and `0` CRC errors / `0` seq gaps.

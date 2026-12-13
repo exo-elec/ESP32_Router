@@ -18,6 +18,9 @@ SRCS = [
     '20_datalink/usb_host_link.c',
     '30_network/zcl_efr32.c',
     '30_network/zb_mesh_registry.c',
+    '40_transport/lan_plug_proto.c',
+    '40_transport/aws_iot_proto.c',
+    '40_transport/ble_setup_proto.c',
     '60_presentation/ws_json_codec.c',
     '70_application/75_core/efr32_test_harness.c',
     '70_application/75_core/edge_rules.c',
@@ -91,6 +94,22 @@ MUTANTS = [
      'if ((eng == NULL) || (snap == NULL) || (snap->link_stale != 0u))', 'if ((eng == NULL) || (snap == NULL))'),
     ('rules_disable_cooldown_guard', '70_application/75_core/edge_rules.c',
      'if (r->has_fired && ((uint32_t)(now_ms - r->last_fire_ms) < cd_ms))', 'if (0)'),
+    ('lan_plug_disable_ipv4_guard', '40_transport/lan_plug_proto.c',
+     'if (!lan_plug_validate_ipv4(ip))', 'if (0)'),
+    ('lan_plug_disable_persist_crc', '40_transport/lan_plug_proto.c',
+     'if (calc != blob->crc32)', 'if (0)'),
+    ('lan_plug_disable_tuya_55aa_crc', '40_transport/lan_plug_proto.c',
+     'if (want_crc != calc_crc)', 'if (0)'),
+    ('lan_plug_disable_tuya_6699_suffix', '40_transport/lan_plug_proto.c',
+     'if (get_be32(&buf[total_len - 4u]) != TUYA_6699_SUFFIX)', 'if (0)'),
+    ('lan_plug_disable_pkcs7_check', '40_transport/lan_plug_proto.c',
+     'if (in[in_len - 1u - i] != pad)', 'if (0)'),
+    ('aws_disable_endpoint_guard', '40_transport/aws_iot_proto.c',
+     'if (!aws_iot_validate_endpoint(endpoint))', 'if (0)'),
+    ('aws_allow_unprovisioned_cert', '40_transport/aws_iot_proto.c',
+     'st->has_root_ca && st->has_client_cert && st->has_private_key', '1'),
+    ('ble_setup_allow_unknown_proto', '40_transport/ble_setup_proto.c',
+     'if (out_cmd->proto == LAN_PLUG_PROTO_NONE) return -1;', '/* mutant */'),
 ]
 
 
@@ -101,7 +120,7 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / 'repo'
-        for d in ('00_common', '10_phy', '20_datalink', '30_network', '60_presentation', '70_application', 'tests'):
+        for d in ('00_common', '10_phy', '20_datalink', '30_network', '40_transport', '60_presentation', '70_application', 'tests'):
             shutil.copytree(root / d, work / d)
 
         for name, rel, old, new in MUTANTS:

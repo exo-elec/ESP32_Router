@@ -9,6 +9,7 @@ LAYER_ORDER = {
     '10_phy': 10,
     '20_datalink': 20,
     '30_network': 30,
+    '40_transport': 40,
     '60_presentation': 60,
     '70_application': 70,
 }
