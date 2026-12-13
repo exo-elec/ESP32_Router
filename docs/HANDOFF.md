@@ -9,7 +9,7 @@
 > - **Verified on physical V1.2 board over USB2 (`COM12`, 2026-12-13, `v0.6.0`):**
 >   - Probed `ESP32-S3 rev v0.2` (`MAC 7c:4f:ad:82:f4:90`, 8 MB Quad Flash + 2 MB Quad PSRAM; silicon `device_id="S3-7C4FAD82F490"`).
 >   - Flashed `exo_zigbee_gateway.bin` (`v0.6.0`) + `rcp_fw.bin` over **USB2 only** without `--erase` (`upgrades=4`, `boot=#9`); verified **`Hub-GW-F490`** Direct BLE advertising (`ble_adv=true`), zero-DNS mDNS `gw-7c4fad82f490.local` (`_zigbee-gw._tcp`), Tuya v3.4 (`0xFF01`) + eWeLink (`0xFF02`) NVS smart-plug control + Fall Alert edge-rule firing (`fire_count=1`, zero secret leak), `wifi-clear` (`ESP_OK`), `PAN=0x6C4D ch=13`, and **`0.38 s` zero-click `ESP32_HOST v0.6.0` auto-connect** (`0` CRC errors, `0` seq gaps).
-> - **Pending next bench steps:** Provision real AWS IoT Core PEM certs (`aws-cert`), plug RJ45 cable or pair Wi-Fi via **ExoLife** BLE Setup for live LAN/AWS cloud check, and join physical `EFR32_Zigbee` + Tuya/eWeLink retail plugs.
+> - **Pending next bench steps:** Run live phone BLE pairing from **ExoLife** (`/mnt/c/Wsl/Matter/ExoLife`, `com.exolife.app`, native Android `exolife/ble` GATT bridge) to **`Hub-GW-F490`** (`S3-7C4FAD82F490`) to transfer 2.4 GHz Wi-Fi credentials or plug RJ45 Ethernet, provision real AWS IoT Core PEM certs (`aws-cert`), and join physical `EFR32_Zigbee` (`ExoRemote`) + Tuya/eWeLink retail plugs.
 
 ---
 
