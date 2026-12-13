@@ -12,6 +12,7 @@ SRCS = [
     '00_common/persist_store.c',
     '00_common/sync_proto.c',
     '00_common/host_frame.c',
+    '00_common/zcl_exo_mfg.c',
     '10_phy/bsp_s3h2_v12.c',
     '20_datalink/efr32_uart_mux.c',
     '20_datalink/usb_host_link.c',
@@ -72,6 +73,14 @@ MUTANTS = [
      'ctx->tx_drops_relay++;', '/* mutant */'),
     ('ws_disable_room_cmd_ack', '60_presentation/ws_json_codec.c',
      '(strncmp(cmd, "room.", 5u) == 0) ||', ''),
+    ('exo_mfg_disable_crc16', '00_common/zcl_exo_mfg.c',
+     'if (rx_crc != calc_crc)', 'if (0)'),
+    ('zcl_leak_posture_when_unoccupied', '30_network/zcl_efr32.c',
+     'if (occ != 0u) {', 'if (1) {'),
+    ('zcl_leak_hrv_low_quality', '30_network/zcl_efr32.c',
+     'if (qual >= ZCL_EFR32_MIN_QUALITY_PCT) {', 'if (1) {'),
+    ('exo_mfg_allow_control_char_cli', '00_common/zcl_exo_mfg.c',
+     'if ((ch < 0x20u) || (ch > 0x7Eu))', 'if (0)'),
 ]
 
 

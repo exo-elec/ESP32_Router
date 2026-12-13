@@ -51,6 +51,7 @@ extern "C" {
 #define USB_CTRL_CMD_CLEAN_REBOOT     0x19u /* marks clean_shutdown & reboots after reply TX */
 #define USB_CTRL_CMD_GET_NET          0x1Au /* reply: JSON array of eth/sta IPv4 interfaces */
 #define USB_CTRL_CMD_GET_ZCL          0x1Bu /* reply: EFR32_Flutter VitalsReading JSON snapshot */
+#define USB_CTRL_CMD_PLUG_ONOFF       0x1Cu /* req: [short_lo, short_hi, ep, onoff(0|1|2)] */
 #define USB_CTRL_CMD_EXIT_FRAMED      0x1Fu /* sends OK then returns USB2 to plain ASCII CLI */
 
 /* SET_RELAY_MASK (0x03) subscription bitmask (u16 LE). */
@@ -127,7 +128,7 @@ typedef struct {
     usb_host_link_cb_t     cb;
     host_frame_decoder_t   rx_dec;
     uint8_t                rx_payload_buf[USB_LINK_RX_PAYLOAD_MAX];
-    char                   rcp_version[48];
+    char                   rcp_version[80];
 
     uint8_t                framed_active;
     uint8_t                pad0;

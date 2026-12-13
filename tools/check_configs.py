@@ -111,8 +111,11 @@ def main() -> int:
             ('00_common/sync_proto.c', '00_common/sync_proto.c'),
             ('00_common/host_frame.h', '00_common/host_frame.h'),
             ('00_common/host_frame.c', '00_common/host_frame.c'),
+            ('00_common/zcl_exo_mfg.h', '00_common/zcl_exo_mfg.h'),
+            ('00_common/zcl_exo_mfg.c', '00_common/zcl_exo_mfg.c'),
             ('tests/golden/sync_proto_golden.json', 'tests/golden/sync_proto_golden.json'),
             ('tests/golden/host_frame_golden.json', 'tests/golden/host_frame_golden.json'),
+            ('tests/golden/zcl_exo_mfg_golden.json', 'tests/golden/zcl_exo_mfg_golden.json'),
         ]
         for local_rel, peer_rel in pairs:
             lp = root / local_rel
@@ -122,13 +125,31 @@ def main() -> int:
                     errors.append('Byte drift vs sibling EFR32_Zigbee: %s != %s' % (local_rel, peer_rel))
                 sibling_checked += 1
 
+    # 6. Cross-repo MAJOR.MINOR (x.y) version parity with sibling ESP32_HOST (patch z independent)
+    host_repo = root.parent / 'ESP32_HOST'
+    host_xy_ok = ''
+    if host_repo.is_dir() and m:
+        fw_xy = '.'.join(m.group(1).split('.')[:2])
+        host_ver_file = host_repo / 'esp32_host' / 'version.py'
+        if not host_ver_file.is_file():
+            host_ver_file = host_repo / 'esp32_host' / '__init__.py'
+        if host_ver_file.is_file():
+            hm = re.search(r'(?:VERSION|__version__)\s*=\s*"([^"]+)"', host_ver_file.read_text(encoding='utf-8'))
+            if hm:
+                host_xy = '.'.join(hm.group(1).split('.')[:2])
+                if fw_xy != host_xy:
+                    errors.append('MAJOR.MINOR drift vs ESP32_HOST: fw=%s (x.y=%s) != host=%s (x.y=%s)' %
+                                  (m.group(1), fw_xy, hm.group(1), host_xy))
+                else:
+                    host_xy_ok = ', ESP32_HOST x.y=%s matched' % host_xy
+
     if errors:
         for e in errors:
             print('CONFIG ERROR:', e)
         return 1
 
-    print('PASS: check_configs (4 partition maps, V1.2 4MB/W5500 defaults, CMake OSI srcs, version%s)' %
-          (', %d/6 EFR32_Zigbee byte-identical files' % sibling_checked if sibling_checked else ''))
+    print('PASS: check_configs (4 partition maps, V1.2 4MB/W5500 defaults, CMake OSI srcs, version%s%s)' %
+          (', %d/9 EFR32_Zigbee byte-identical files' % sibling_checked if sibling_checked else '', host_xy_ok))
     return 0
 
 

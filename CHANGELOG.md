@@ -2,6 +2,21 @@
 
 All notable EXO-ELEC changes on branch `dev/S3H2` (forked from `espressif/esp-thread-br` `main` @ `14fee1d`) are documented here.
 
+## [0.4.0] - 2026-12-13
+
+### Added
+- **EXO Manufacturer-Specific ZCL Cluster `0xFC00` (mfg code `0x1049`, EP1) Full 2nd-Gen Bridge (`00_common/zcl_exo_mfg.{h,c}`, `30_network/zcl_efr32.{h,c}`, `60_presentation/ws_json_codec.c`, `firmware/zigbee_gateway/`):**
+  - Byte-identical strict-C89 zero-heap codec synced 9/9 with `EFR32_Zigbee` (`dev/B520`), carrying 4D posture, 2D `(target_x_cm, target_y_cm)` + `active_zone_type`, `state_confidence`, HRV (`RMSSD`/`SDNN`), `resp_pause_flag`, HVAC PMV comfort band (`-3..+3`), `radar_sleeping`, `radome_blocked`, up to 4 compact co-sleeper slots, `FLASH ZONE` CLI commands/replies, `128 B` `vital_params` OTA chunks, and `IR_TX`/`IR_ACK`.
+  - Enforced strict fail-closed coercion in `zcl_efr32_snapshot()` (empty room or stale link zeroes posture, `(target_x, target_y)`, HRV, and co-sleepers; quality `< 25%` withholds HRV/resp_pause).
+  - Emits full 2nd-gen `EFR32_Flutter` `VitalsReading.fromJson()` WebSocket JSON (`posture`, `target_x_cm`, `target_y_cm`, `active_zone_type`, `hrv_rmssd_ms`, `hrv_sdnn_ms`, `resp_pause_flag`, `hvac_pmv_band`, `radar_sleeping`, `radome_blocked`, `co_sleep_guarded`, `co_sleep_separated`, `co_sleepers[]`).
+  - Added real Zigbee 3.0 Smart Plug `On/Off (0x0006)` control (`exo_gw_send_plug_onoff`, CLI `plug <short_hex> <ep> <on|off|toggle>`, and USB2 Stream 4 Control TLV `0x1C`), `0xFC00` ZDO bind during device interview, `zcl-ext-sim` bench loopback injector, and expanded `rcp_version[80]` so full `ESP32-H2` version timestamps never truncate.
+- **Hardware V1.2 S3→H2 Status LEDs, `SW4 BOOT2` Button & W5500 LAN PHY Control (`00_common/board_pins.h`, `firmware/rcp_h2/`, `firmware/zigbee_gateway/main/exo_board_io.{h,c}`):**
+  - Assigned populated `0 Ω` inter-chip bridges `R18` (`S3_GPIO6 → H2_GPIO12 → D10 Green H2_GPIO22`) and `R19` (`S3_GPIO5 → H2_GPIO4 → D11 Blue H2_GPIO25`) for real-time status LED control with zero Spinel modification (since `ESP32-S3` has no direct on-board LEDs and `D9` Red is hardwired to `3V3`).
+  - Added self-contained `firmware/rcp_h2/` ESP32-H2 unified RCP project (`OPENTHREAD_NCP_VENDOR_HOOK=y`) with 2× power-on blink POST and 25 ms active-low LED mirror (`CONFIG_RCP_SRC_DIR="${CMAKE_SOURCE_DIR}/../rcp_h2/build"`, auto-flashed via `AUTO_UPDATE_RCP`).
+  - Added `exo_board_io` live patterns (D10 Green = Zigbee / Permit-Join / Occupied / Fall SOS; D11 Blue = W5500 LAN PHY / IPv4 / Wi-Fi / Critical MIL), `SW4 BOOT2 (GPIO0)` short-press Permit Join & long-press DTC clear, and CLI `led <auto|on|off|blink>`.
+  - Lowered Sub-Ethernet V1.0 W5500 SPI2 clock from `36 MHz` to `20 MHz` (GPIO-matrix reliable across `J4/J2`) and registered `ETH_EVENT` PHY link/speed/duplex tracking (`net-status` + `GW_DTC_ETH_W5500_LINK_DOWN`).
+- **Cross-Repo `vx.y.z` Compatibility Policy:** Locked `ESP32_Router` firmware and `ESP32_HOST` to share matching `MAJOR.MINOR` (`0.4.x`) while allowing independent `PATCH` (`z`) upgrades on either side.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

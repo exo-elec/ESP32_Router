@@ -1,6 +1,6 @@
 # System Architecture & Proven Stack (`ESP32_Router`, `dev/S3H2`)
 
-> **Status:** Software architecture, C89 protocol/test core, and ESP-IDF project scaffolding complete; **no physical ESP32-S3/H2 board has run this code yet.** Target runtime measurements (heap high-water mark, W5500 throughput, Zigbee/Thread RF RSSI/LQI, and EFR32 join latency) remain pending board bring-up ([`docs/HANDOFF.md`](../HANDOFF.md)).
+> **Status (`v0.4.0`, 2026-12-13):** Host verification (`python3 tools/run_checks.py`, `28/28` mutants killed), ESP-IDF `v5.5.5` cross-compilation (`firmware/rcp_h2`, `firmware/zigbee_gateway`, `firmware/thread_br`), and physical V1.2 board USB2 (`COM12`) dual-chip bring-up (`ESP32-S3` + auto-flashed `ESP32-H2` LED-mirror RCP, `W5500` `20 MHz` SPI2 + `ETH_EVENT`, live `D10/D11` blink, `0xFC00` loopback) are **VERIFIED** ([`docs/HANDOFF.md`](../HANDOFF.md)). Live RJ45 DHCP link and over-the-air physical `EFR32_Zigbee` join remain pending next bench hookup.
 
 ---
 
@@ -17,10 +17,10 @@ flowchart LR
     end
 
     subgraph GW["ESP32_Router (dev/S3H2) — ESP Thread BR / Zigbee GW + Sub-Ethernet"]
-        H2["ESP32-H2-MINI-1\nOfficial ESP-IDF ot_rcp\nIEEE 802.15.4 Spinel RCP\n(OPENTHREAD_NCP_VENDOR_HOOK=y)"]
+        H2["ESP32-H2-MINI-1\nfirmware/rcp_h2 (ESP-IDF ot_rcp)\nIEEE 802.15.4 Spinel RCP + D10/D11 LED Mirror\n(OPENTHREAD_NCP_VENDOR_HOOK=y)"]
         S3["ESP32-S3-WROOM-1-M0N4R2 (V1.2 4MB)\nProfile 1: firmware/zigbee_gateway (esp-zigbee-lib v2)\nProfile 2: firmware/thread_br (esp-thread-br + Matter 1.5)\nShared: OSI L0..L7 C89 Core (00_common..70_application)"]
-        ETH["Sub-Ethernet Daughter Board\nWiznet W5500 (SPI2 36 MHz)\nRJ45 10/100 LAN"]
-        H2 <-- "UART1 460800 (S3 GPIO17/18)\n+ RESET/BOOT (GPIO7/8)\n+ 4-wire PTA (GPIO10..13)" --> S3
+        ETH["Sub-Ethernet Daughter Board\nWiznet W5500 (SPI2 20 MHz + ETH_EVENT)\nRJ45 10/100 LAN"]
+        H2 <-- "UART1 460800 (S3 GPIO17/18)\n+ RESET/BOOT (GPIO7/8)\n+ 4-wire PTA (GPIO10..13)\n+ R18/R19 LEDs (S3 GPIO6/5 -> H2 IO12/4)" --> S3
         S3 <-- "SPI2 (GPIO21/45/38/41/39/40)" --> ETH
     end
 
@@ -46,7 +46,7 @@ We strictly follow the EXO-ELEC rule of rebasing on **official vendor SDKs** rat
 | Layer | Phase 1: `firmware/zigbee_gateway` (Now) | Phase 2: `firmware/thread_br` (Thread / Matter 1.5) | Upstream Authority |
 |---|---|---|---|
 | **Base RTOS & Drivers** | ESP-IDF `v5.5.6` (`FreeRTOS`, `lwIP`, `esp_eth` W5500, `esp_http_server` WS, `esp_console`) | ESP-IDF `v5.5.6` (`FreeRTOS`, `lwIP` IPv6 forward + NAT64, `esp_eth` W5500, `mdns`) | `espressif/esp-idf` (`880a203`) |
-| **ESP32-H2 Radio Firmware** | Official `$IDF_PATH/examples/openthread/ot_rcp` (`OPENTHREAD_NCP_VENDOR_HOOK=y`) | Official `$IDF_PATH/examples/openthread/ot_rcp` (identical binary!) | `espressif/esp-idf` (`880a203`) |
+| **ESP32-H2 Radio Firmware** | In-repo `firmware/rcp_h2/` (`OPENTHREAD_NCP_VENDOR_HOOK=y` + `D10/D11` LED mirror) | In-repo `firmware/rcp_h2/` (identical binary!) | `espressif/esp-idf` (`880a203`) |
 | **RCP Auto-Flashing** | `espressif/esp_rcp_update` (~1.6/1.7) over `GPIO7` (RESET) / `GPIO8` (BOOT) + `rcp_fw` SPIFFS | `espressif/esp_rcp_update` (~1.7) over `GPIO7` / `GPIO8` + `rcp_fw` SPIFFS | `espressif/esp-thread-br` (`14fee1d`) & `esp-zigbee-sdk` (`1c634c9`) |
 | **802.15.4 Host Stack** | `espressif/esp-zigbee-lib >= 2.0.0` (Zigbee 3.0 Coordinator + ZHA Gateway + IAS Zone CIE) | Forked `espressif/esp-thread-br` (`esp_ot_br_server`, `esp_br_http_ota`, `esp_ot_cli_extension`, `thread_border_router`) | `espressif/esp-zigbee-sdk` (`1c634c9`) / `espressif/esp-thread-br` (`14fee1d`) |
 | **Backbone Network** | W5500 Sub-Ethernet LAN (primary, zero 2.4 GHz RF coex penalty) or Wi-Fi STA (fallback) | W5500 Sub-Ethernet LAN (primary) or Wi-Fi STA + SoftAP setup | `espressif/esp-idf` `protocol_examples_common` |

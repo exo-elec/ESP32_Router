@@ -28,6 +28,7 @@
 
 #include "10_phy/bsp_s3h2_v12.h"
 #include "20_datalink/usb_host_link.h"
+#include "exo_board_io.h"
 #include "zigbee_gateway.h"
 
 static const char *TAG = "EXO_BENCH";
@@ -248,6 +249,16 @@ static uint8_t usb_link_ctrl_cb_impl(uint8_t        cmd,
         size_t n = format_zcl_vitals_json((char *)reply_body, reply_cap);
         *out_reply_len = (uint16_t)n;
         return (n > 0u) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_PLUG_ONOFF: {
+        if ((body == NULL) || (body_len != 4u)) {
+            return HOST_CTRL_STATUS_BAD_ARGS;
+        }
+        uint16_t short_addr = (uint16_t)((uint16_t)body[0] | ((uint16_t)body[1] << 8u));
+        uint8_t ep = body[2];
+        uint8_t onoff = body[3];
+        esp_err_t err = exo_gw_send_plug_onoff(short_addr, ep, onoff);
+        return (err == ESP_OK) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BAD_ARGS;
     }
     default:
         return HOST_CTRL_STATUS_UNKNOWN_CMD;
@@ -583,6 +594,13 @@ static int cmd_net_status(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
+    exo_gw_runtime_t *rt = exo_gw_get_runtime();
+    printf("eth_phy=%s speed=%uMbps duplex=%s eth_ip_up=%u wifi_ip_up=%u\n",
+           rt->eth_phy_link_up ? "UP" : "DOWN",
+           (unsigned)rt->eth_speed_mbps,
+           rt->eth_full_duplex ? "full" : "half",
+           rt->eth_link_up ? 1u : 0u,
+           rt->wifi_link_up ? 1u : 0u);
     esp_netif_t *netif = NULL;
     while ((netif = esp_netif_next_unsafe(netif)) != NULL) {
         esp_netif_ip_info_t ip;
@@ -592,6 +610,29 @@ static int cmd_net_status(int argc, char **argv)
                    desc ? desc : "?", IP2STR(&ip.ip), IP2STR(&ip.netmask), IP2STR(&ip.gw));
         }
     }
+    return 0;
+}
+
+static int cmd_led(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("led mode=%s (usage: led <auto|on|off|blink>)\n",
+               exo_board_io_mode_name(exo_board_io_get_mode()));
+        return 0;
+    }
+    if (strcmp(argv[1], "auto") == 0) {
+        exo_board_io_set_mode(EXO_LED_MODE_AUTO);
+    } else if (strcmp(argv[1], "on") == 0) {
+        exo_board_io_set_mode(EXO_LED_MODE_ON);
+    } else if (strcmp(argv[1], "off") == 0) {
+        exo_board_io_set_mode(EXO_LED_MODE_OFF);
+    } else if (strcmp(argv[1], "blink") == 0) {
+        exo_board_io_set_mode(EXO_LED_MODE_BLINK);
+    } else {
+        printf("Usage: led <auto|on|off|blink>\n");
+        return 1;
+    }
+    printf("led mode -> %s (ESP_OK)\n", exo_board_io_mode_name(exo_board_io_get_mode()));
     return 0;
 }
 
@@ -734,6 +775,89 @@ static int cmd_zcl_sim(int argc, char **argv)
     return 0;
 }
 
+static int cmd_zcl_ext_sim(int argc, char **argv)
+{
+    if (argc < 8) {
+        printf("Usage: zcl-ext-sim <posture 0..4> <tx_cm> <ty_cm> <zone 0..8> <rmssd_ms> <sdnn_ms> <pmv -3..3> [cosleep_cnt]\n");
+        return 1;
+    }
+    zcl_exo_ext_telemetry_t in;
+    zcl_exo_ext_telemetry_t decoded;
+    uint8_t wire[ZCL_EXO_EXT_TELEM_BYTES];
+    memset(&in, 0, sizeof(in));
+
+    in.posture = (uint8_t)atoi(argv[1]);
+    in.target_x_cm = (int16_t)atoi(argv[2]);
+    in.target_y_cm = (int16_t)atoi(argv[3]);
+    in.active_zone_type = (uint8_t)atoi(argv[4]);
+    in.hrv_rmssd_ms_x10 = (uint16_t)(atof(argv[5]) * 10.0 + 0.5);
+    in.hrv_sdnn_ms_x10 = (uint16_t)(atof(argv[6]) * 10.0 + 0.5);
+    in.hvac_pmv_band = (int8_t)atoi(argv[7]);
+    in.co_sleep_count = (argc >= 9) ? (uint8_t)atoi(argv[8]) : 0u;
+    if (in.co_sleep_count > ZCL_EXO_MAX_CO_SLEEPERS) {
+        in.co_sleep_count = ZCL_EXO_MAX_CO_SLEEPERS;
+    }
+    in.flags = (uint8_t)(ZCL_EXO_FLAG_TARGET_XY_VALID | ZCL_EXO_FLAG_PMV_VALID);
+    if (in.co_sleep_count > 1u) {
+        in.flags = (uint8_t)(in.flags | ZCL_EXO_FLAG_CO_SLEEP_GUARDED | ZCL_EXO_FLAG_CO_SLEEP_SEPARATED);
+    }
+    in.state_confidence = 91u;
+    in.ddisp_um_x10 = 1850;
+    in.branch_id = 2u;
+    for (uint8_t i = 0u; i < in.co_sleep_count; i++) {
+        in.co_sleepers[i].occupied = 1u;
+        in.co_sleepers[i].hr_bpm = (uint8_t)(60u + (i * 5u));
+        in.co_sleepers[i].rr_rpm = (uint8_t)(13u + i);
+        in.co_sleepers[i].vital_state = 4u;
+        in.co_sleepers[i].posture = in.posture;
+        in.co_sleepers[i].spatially_separated = (in.co_sleep_count > 1u) ? 1u : 0u;
+    }
+
+    if ((zcl_exo_pack_ext_telemetry(&in, wire) != 0) ||
+        (zcl_exo_unpack_ext_telemetry(wire, sizeof(wire), &decoded) != 0)) {
+        printf("zcl-ext-sim -> pack/unpack failed\n");
+        return 1;
+    }
+
+    exo_gw_runtime_t *rt = exo_gw_get_runtime();
+    if (xSemaphoreTake(rt->lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        (void)zcl_efr32_on_exo_ext_telemetry(&rt->zcl, 0xFFFEu, &decoded, 250u, -38, exo_gw_now_ms());
+        rt->last_efr32_short = 0xFFFEu;
+        xSemaphoreGive(rt->lock);
+    }
+    exo_gw_publish_current_vitals();
+    printf("zcl-ext-sim -> ESP_OK (posture=%s pos=(%d,%d) zone=%u rmssd=%.1f pmv=%d cs=%u)\n",
+           zcl_exo_posture_name(decoded.posture), (int)decoded.target_x_cm, (int)decoded.target_y_cm,
+           (unsigned)decoded.active_zone_type, (double)decoded.hrv_rmssd_ms_x10 / 10.0,
+           (int)decoded.hvac_pmv_band, (unsigned)decoded.co_sleep_count);
+    return 0;
+}
+
+static int cmd_plug(int argc, char **argv)
+{
+    if (argc < 4) {
+        printf("Usage: plug <short_hex> <ep> <on|off|toggle>\n");
+        return 1;
+    }
+    uint16_t short_addr = (uint16_t)strtoul(argv[1], NULL, 0);
+    uint8_t ep = (uint8_t)atoi(argv[2]);
+    uint8_t onoff = 0xFFu;
+    if (strcmp(argv[3], "off") == 0 || strcmp(argv[3], "0") == 0) {
+        onoff = 0u;
+    } else if (strcmp(argv[3], "on") == 0 || strcmp(argv[3], "1") == 0) {
+        onoff = 1u;
+    } else if (strcmp(argv[3], "toggle") == 0 || strcmp(argv[3], "2") == 0) {
+        onoff = 2u;
+    }
+    if (onoff == 0xFFu) {
+        printf("Usage: plug <short_hex> <ep> <on|off|toggle>\n");
+        return 1;
+    }
+    esp_err_t err = exo_gw_send_plug_onoff(short_addr, ep, onoff);
+    printf("plug 0x%04x ep=%u %s -> %s\n", (unsigned)short_addr, (unsigned)ep, argv[3], esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
 static void register_console_commands(void)
 {
     const esp_console_cmd_t cmds[] = {
@@ -756,6 +880,9 @@ static void register_console_commands(void)
         { .command = "efr-ping",     .help = "Send host_frame PING over J4 UART0",    .func = &cmd_efr_ping },
         { .command = "efr-version",  .help = "Send host_frame GET_VERSION on UART0",  .func = &cmd_efr_version },
         { .command = "zcl-sim",      .help = "Bench loopback ZCL vitals injection",   .func = &cmd_zcl_sim },
+        { .command = "zcl-ext-sim",  .help = "Bench loopback 0xFC00 ext telemetry",   .func = &cmd_zcl_ext_sim },
+        { .command = "plug",         .help = "Zigbee Smart Plug On/Off: plug <addr> <ep> <on|off|toggle>", .func = &cmd_plug },
+        { .command = "led",          .help = "Control D10 Green/D11 Blue LEDs: led <auto|on|off|blink>", .func = &cmd_led },
     };
     for (size_t i = 0; i < (sizeof(cmds) / sizeof(cmds[0])); i++) {
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmds[i]));

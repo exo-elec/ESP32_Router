@@ -12,6 +12,7 @@ SRCS = [
     '00_common/persist_store.c',
     '00_common/sync_proto.c',
     '00_common/host_frame.c',
+    '00_common/zcl_exo_mfg.c',
     '10_phy/bsp_s3h2_v12.c',
     '20_datalink/efr32_uart_mux.c',
     '20_datalink/usb_host_link.c',
@@ -41,6 +42,14 @@ def verify_flutter_json_contract(raw_json: str) -> None:
         'link_stale': bool,
         'lqi': int,
         'rssi_dbm': int,
+        'posture': str,
+        'active_zone_type': int,
+        'resp_pause_flag': bool,
+        'radar_sleeping': bool,
+        'radome_blocked': bool,
+        'co_sleep_guarded': bool,
+        'co_sleep_separated': bool,
+        'co_sleepers': list,
     }
     for key, typ in required.items():
         if key not in obj or not isinstance(obj[key], typ):
@@ -69,8 +78,10 @@ def main() -> int:
 
         sync_golden = root / 'tests' / 'golden' / 'sync_proto_golden.json'
         hf_golden = root / 'tests' / 'golden' / 'host_frame_golden.json'
+        exo_golden = root / 'tests' / 'golden' / 'zcl_exo_mfg_golden.json'
         subprocess.run([str(exe), '--verify-sync-golden', str(sync_golden)], check=True)
         subprocess.run([str(exe), '--verify-host-frame-golden', str(hf_golden)], check=True)
+        subprocess.run([str(exe), '--verify-zcl-exo-mfg-golden', str(exo_golden)], check=True)
 
         ws_json = subprocess.check_output([str(exe), '--dump-vitals-json'], text=True).strip()
         verify_flutter_json_contract(ws_json)

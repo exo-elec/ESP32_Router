@@ -18,8 +18,8 @@ All 11 inter-chip nets are populated with `0 Ω (1%)` series jumpers (`R14..R24`
 | RCP_BOOT | BOOT | 8 | R15 0R | GPIO9 | S3 -> H2 boot-mode strap (`AUTO_UPDATE_RCP`) |
 | RCP_UART_RX | UART0 | 17 | R16 0R | GPIO24 (H2_TXD0) | S3 UART1 RX <- H2 TX (Spinel 460800 8N1) |
 | RCP_UART_TX | UART0 | 18 | R17 0R | GPIO23 (H2_RXD0) | S3 UART1 TX -> H2 RX (Spinel 460800 8N1) |
-| RCP_RSV0 | Reserved | 6 | R18 0R | GPIO12 | Reserved inter-chip GPIO (unused by default) |
-| RCP_RSV1 | Reserved | 5 | R19 0R | GPIO4 | Reserved inter-chip GPIO (unused by default) |
+| RCP_RSV0 | LED_GREEN_CTRL | 6 | R18 0R | GPIO12 | S3 -> H2 real-time control for `D10` Green LED (`H2_GPIO22`) |
+| RCP_RSV1 | LED_BLUE_CTRL | 5 | R19 0R | GPIO4 | S3 -> H2 real-time control for `D11` Blue LED (`H2_GPIO25`) |
 | RCP_RSV2 | Reserved | 4 | R20 0R | GPIO5 | Reserved inter-chip GPIO (unused by default) |
 | PTA_REQ | PTA | 12 | R23 0R | GPIO0 | 4-wire RF Coex request (or optional SPI RCP SCLK) |
 | PTA_PRIO | PTA | 10 | R21 0R | GPIO2 | 4-wire RF Coex priority (or optional SPI RCP CS) |
@@ -36,7 +36,7 @@ The Sub-Ethernet daughter board plugs on top of `J4` (`CON13X2` male) via its bo
 <!-- W5500_TABLE_BEGIN -->
 | Function | ESP32-S3 GPIO | J4 Pin | Sub-Eth Series R | W5500 Pin | Direction / Note |
 |---|---:|---:|---|---|---|
-| ETH_SPI_SCLK | 21 | 11 | R30 33R | 33 (SCLK) | SPI2 clock (up to 36 MHz, 33R EMI) |
+| ETH_SPI_SCLK | 21 | 11 | R30 33R | 33 (SCLK) | SPI2 clock (`20 MHz` GPIO-matrix safe, 33R EMI) |
 | ETH_SPI_MOSI | 45 | 14 | R31 33R | 35 (MOSI) | SPI2 MOSI (33R EMI; S3 `VDD_SPI` strap — safe, W5500 input Hi-Z) |
 | ETH_SPI_MISO | 38 | 18 | R23 33R | 34 (MISO) | SPI2 MISO (33R EMI) |
 | ETH_SPI_CS | 41 | 21 | R25 0R | 32 (SCSn) | SPI2 chip select (active low) |
@@ -54,11 +54,12 @@ The Sub-Ethernet daughter board plugs on top of `J4` (`CON13X2` male) via its bo
 | SoC | Function | Pin(s) | Schematic Ref | Note |
 |---|---|---|---|---|
 | ESP32-S3 | USB2 D- / D+ | GPIO19 / GPIO20 | `J2`, R39/R40 0R | Primary dev/flash/console port (`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`). `U4` CP2102N is **NC**. |
-| ESP32-S3 | BOOT2 / RESET2 | GPIO0 / EN | `SW4` / `SW3` | Hold BOOT2 + tap RESET2 for manual ROM download (normally auto via USB-Serial-JTAG). |
+| ESP32-S3 | BOOT2 / RESET2 | GPIO0 / EN | `SW4` / `SW3` | Runtime: short press `BOOT2` = Permit Join 180 s, long press (>=2.5 s) = Clear DTCs. Hold + RESET2 for manual ROM download. |
 | ESP32-H2 | USB1 D- / D+ | GPIO26 / GPIO27 | `J1` | Direct H2 flash/monitor (optional; not needed when `AUTO_UPDATE_RCP=y`). |
 | ESP32-H2 | BOOT1 / RESET1 | GPIO9 / EN | `SW1` / `SW2` | Shared with S3 `GPIO8`/`GPIO7` auto-RCP control. |
-| ESP32-H2 | Green / Blue LED | GPIO22 / GPIO25 | `D10` / `D11` (R10/R12 1k) | Active-low to `VCC_3V3` (optional/status on H2). |
-| Main Board | Red Power LED | `VCC_3V3` | `D9` (R9 5.1k) | Always on when 3.3 V LDO (`U3` `SGM2212-3.3`) is powered. |
+| ESP32-H2 | Green / Blue LED | GPIO22 / GPIO25 | `D10` / `D11` (R10/R12 1k) | Active-low to `VCC_3V3`. Mirrored live from `S3_GPIO6 -> H2_GPIO12` (Green: Zigbee/EFR32) and `S3_GPIO5 -> H2_GPIO4` (Blue: LAN/Wi-Fi/DTC). |
+| Sub-Ethernet | RJ45 Link / Act LEDs | W5500 pin 25 / 27 | `J1` `YLED` / `GLED` (R13/R12 330R) | Hardware-driven by W5500: Yellow = 10/100 PHY Link UP, Green = Ethernet Activity blink. |
+| Main Board | Red Power LED | `VCC_3V3` | `D9` (R9 5.1k) | Always on solid when 3.3 V LDO (`U3` `SGM2212-3.3`) is powered. |
 
 ---
 

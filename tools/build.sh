@@ -63,21 +63,17 @@ if [[ -n "$PORT" ]]; then
 fi
 
 if [[ "$MODE" == "rcp" ]]; then
-    RCP_DIR="$IDF_PATH/examples/openthread/ot_rcp"
-    if [[ ! -d "$RCP_DIR" ]]; then
-        echo "ERROR: Missing ESP-IDF ot_rcp example at $RCP_DIR" >&2
-        exit 1
-    fi
-    echo "==> Building unified ESP32-H2 ot_rcp (for both Zigbee Gateway & Thread BR)..."
+    RCP_DIR="$ROOT/firmware/rcp_h2"
+    echo "==> Building unified in-repo ESP32-H2 ot_rcp (+ D10/D11 LED mirror)..."
     cd "$RCP_DIR"
-    idf.py -DSDKCONFIG_DEFAULTS="$ROOT/firmware/rcp_h2/sdkconfig.defaults.esp32h2" set-target esp32h2
-    idf.py -DSDKCONFIG_DEFAULTS="$ROOT/firmware/rcp_h2/sdkconfig.defaults.esp32h2" build
+    idf.py -DSDKCONFIG_DEFAULTS="$RCP_DIR/sdkconfig.defaults.esp32h2" set-target esp32h2
+    idf.py -DSDKCONFIG_DEFAULTS="$RCP_DIR/sdkconfig.defaults.esp32h2" build
     if [[ "$DO_FLASH" -eq 1 ]]; then
         echo "==> Flashing ESP32-H2 directly via USB1..."
         [[ "$DO_ERASE" -eq 1 ]] && idf.py "${PORT_ARGS[@]}" erase-flash
         idf.py "${PORT_ARGS[@]}" flash
     else
-        echo "OK: Built $RCP_DIR/build/ot_rcp.bin (will be auto-packed into ESP32-S3 rcp_fw SPIFFS)"
+        echo "OK: Built $RCP_DIR/build/esp_ot_rcp.bin (auto-packed into ESP32-S3 rcp_fw SPIFFS)"
     fi
     exit 0
 fi
@@ -88,7 +84,7 @@ case "$MODE" in
     *) echo "ERROR: Mode must be rcp, zigbee, or thread (got: $MODE)" >&2; exit 2 ;;
 esac
 
-RCP_BUILD="$IDF_PATH/examples/openthread/ot_rcp/build"
+RCP_BUILD="$ROOT/firmware/rcp_h2/build"
 if [[ ! -d "$RCP_BUILD" ]]; then
     echo "NOTE: $RCP_BUILD not found — building unified ESP32-H2 ot_rcp first..."
     "$0" rcp

@@ -1,0 +1,38 @@
+{
+  "cluster_id": "0xFC00",
+  "mfg_code": "0x1049",
+  "version": 1,
+  "ext_telemetry": {
+    "wire_hex": "01c2010159ffd3ffb900a90162023a0702023e0e99440f97000000000000991c",
+    "expected": {
+      "flags": 194,
+      "posture": 1,
+      "active_zone_type": 1,
+      "state_confidence": 89,
+      "hvac_pmv_band": -1,
+      "target_x_cm": -45,
+      "target_y_cm": 185,
+      "hrv_rmssd_ms_x10": 425,
+      "hrv_sdnn_ms_x10": 610,
+      "ddisp_um_x10": 1850,
+      "co_sleep_count": 2,
+      "branch_id": 2
+    }
+  },
+  "ir_tx": {
+    "wire_hex": "0702011801020027da11",
+    "expected": {
+      "seq": 7,
+      "protocol": 2,
+      "power": 1,
+      "temp_c": 24,
+      "mode": 1,
+      "fan": 2,
+      "code": 299509504
+    }
+  },
+  "zone_cli": {
+    "ascii": "FLASH ZONE META 400 500 0 1",
+    "wire_hex": "464c415348205a4f4e45204d455441203430302035303020302031"
+  }
+}

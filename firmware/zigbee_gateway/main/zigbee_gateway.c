@@ -13,6 +13,7 @@
 
 #include "esp_check.h"
 #include "esp_err.h"
+#include "esp_eth.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -38,11 +39,14 @@
 #include "ezbee/zdo/zdo_bind_mgmt.h"
 #include "ezbee/zcl/zcl_general_cmd.h"
 #include "ezbee/zcl/cluster/analog_input_desc.h"
+#include "ezbee/zcl/cluster/custom.h"
 #include "ezbee/zcl/cluster/ias_zone.h"
 #include "ezbee/zcl/cluster/multistate_input_desc.h"
 #include "ezbee/zcl/cluster/occupancy_sensing_desc.h"
+#include "ezbee/zcl/cluster/on_off.h"
 #include "ezbee/zcl/cluster/on_off_desc.h"
 
+#include "exo_board_io.h"
 #include "exo_persist_nvs.h"
 #include "exo_uart_bench.h"
 #include "exo_ws_server.h"
@@ -65,7 +69,7 @@ uint32_t exo_gw_now_ms(void)
 void exo_gw_publish_current_vitals(void)
 {
     static uint8_t s_sync_seq = 0;
-    char json_buf[640];
+    char json_buf[1280];
     uint8_t sync_frame[EFR32_SYNC_FRAME_BYTES];
     size_t len = 0;
     bool have_sync = false;
@@ -87,6 +91,7 @@ void exo_gw_publish_current_vitals(void)
         exo_ws_server_broadcast_text(json_buf, len);
         gw_prof_record_us(GW_PROF_SLOT_WS_BROADCAST, (uint32_t)(esp_timer_get_time() - t1));
         g_gw_debug_monitor.ws_tx_seq++;
+        exo_board_io_pulse_activity();
     }
 }
 
@@ -206,7 +211,86 @@ esp_err_t exo_gw_open_permit_join(uint8_t seconds)
     esp_zigbee_lock_acquire(portMAX_DELAY);
     ezb_err_t err = ezb_bdb_open_network(seconds);
     esp_zigbee_lock_release();
+    if (err == EZB_ERR_NONE) {
+        exo_board_io_notify_permit_join(seconds);
+    }
     return (err == EZB_ERR_NONE) ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t exo_gw_send_plug_onoff(uint16_t short_addr, uint8_t dst_ep, uint8_t cmd)
+{
+    if ((short_addr == 0u) || (dst_ep == 0u) || (cmd > 2u)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ezb_zcl_on_off_cmd_t req;
+    memset(&req, 0, sizeof(req));
+    req.cmd_ctrl.dst_addr.addr_mode = EZB_ADDR_MODE_SHORT;
+    req.cmd_ctrl.dst_addr.u.short_addr = short_addr;
+    req.cmd_ctrl.dst_ep = dst_ep;
+    req.cmd_ctrl.src_ep = ESP_ZIGBEE_CUSTOM_GATEWAY_EP_ID;
+
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    ezb_err_t err;
+    if (cmd == 0u) {
+        err = ezb_zcl_on_off_off_cmd_req(&req);
+    } else if (cmd == 1u) {
+        err = ezb_zcl_on_off_on_cmd_req(&req);
+    } else {
+        err = ezb_zcl_on_off_toggle_cmd_req(&req);
+    }
+    esp_zigbee_lock_release();
+    ESP_LOGI(TAG, "Zigbee On/Off (0x0006) cmd=%u -> 0x%04hx ep=%u (err=0x%x)",
+             (unsigned)cmd, short_addr, (unsigned)dst_ep, (unsigned)err);
+    return (err == EZB_ERR_NONE) ? ESP_OK : ESP_FAIL;
+}
+
+static esp_err_t send_exo_mfg_cmd(uint16_t short_addr, uint8_t cmd_id,
+                                  const uint8_t *payload, uint16_t len)
+{
+    if ((short_addr == 0u) || (payload == NULL) || (len == 0u) || (len > ZCL_EXO_ZONE_CLI_MAX_BYTES)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t buf[ZCL_EXO_ZONE_CLI_MAX_BYTES];
+    memcpy(buf, payload, len);
+
+    ezb_zcl_custom_cluster_cmd_t req;
+    memset(&req, 0, sizeof(req));
+    req.cmd_ctrl.dst_addr.addr_mode = EZB_ADDR_MODE_SHORT;
+    req.cmd_ctrl.dst_addr.u.short_addr = short_addr;
+    req.cmd_ctrl.dst_ep = ZCL_EXO_MFG_ENDPOINT;
+    req.cmd_ctrl.src_ep = ESP_ZIGBEE_CUSTOM_GATEWAY_EP_ID;
+    req.cmd_ctrl.cluster_id = ZCL_EXO_MFG_CLUSTER_ID;
+    req.cmd_ctrl.manuf_code = ZCL_EXO_MFG_CODE;
+    req.cmd_ctrl.fc.manuf_specific = 1u;
+    req.cmd_ctrl.fc.direction = 0u; /* Client -> Server */
+    req.cmd_ctrl.fc.dis_default_rsp = 1u;
+    req.cmd_id = cmd_id;
+    req.data_length = len;
+    req.data = buf;
+
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    ezb_err_t err = ezb_zcl_custom_cluster_cmd_req(&req);
+    esp_zigbee_lock_release();
+    return (err == EZB_ERR_NONE) ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t exo_gw_send_exo_zone_cli(uint16_t short_addr, const char *ascii_line)
+{
+    uint8_t buf[ZCL_EXO_ZONE_CLI_MAX_BYTES];
+    size_t len = zcl_exo_pack_zone_cli(ascii_line, buf, sizeof(buf));
+    if (len == 0u) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return send_exo_mfg_cmd(short_addr, ZCL_EXO_CMD_ZONE_CLI_REQ, buf, (uint16_t)len);
+}
+
+esp_err_t exo_gw_send_exo_ir_tx(uint16_t short_addr, const zcl_exo_ir_tx_t *ir)
+{
+    uint8_t buf[ZCL_EXO_IR_TX_BYTES];
+    if (zcl_exo_pack_ir_tx(ir, buf) != 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return send_exo_mfg_cmd(short_addr, ZCL_EXO_CMD_IR_TX, buf, ZCL_EXO_IR_TX_BYTES);
 }
 
 static void stale_check_timer_cb(void *arg)
@@ -287,6 +371,35 @@ static void on_got_ip_event(void *arg, esp_event_base_t base, int32_t event_id, 
     }
 }
 
+static void on_eth_event(void *arg, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    (void)arg;
+    (void)base;
+    esp_eth_handle_t eth_handle = *(esp_eth_handle_t *)event_data;
+    if (event_id == ETHERNET_EVENT_CONNECTED) {
+        eth_speed_t speed = ETH_SPEED_10M;
+        eth_duplex_t duplex = ETH_DUPLEX_HALF;
+        (void)esp_eth_ioctl(eth_handle, ETH_CMD_G_SPEED, &speed);
+        (void)esp_eth_ioctl(eth_handle, ETH_CMD_G_DUPLEX_MODE, &duplex);
+        s_rt.eth_phy_link_up = true;
+        s_rt.eth_speed_mbps = (speed == ETH_SPEED_100M) ? 100u : 10u;
+        s_rt.eth_full_duplex = (duplex == ETH_DUPLEX_FULL);
+        ESP_LOGI(TAG, "W5500 LAN PHY Link UP (%u Mbps %s-duplex) — awaiting DHCP IPv4",
+                 (unsigned)s_rt.eth_speed_mbps, s_rt.eth_full_duplex ? "full" : "half");
+    } else if (event_id == ETHERNET_EVENT_DISCONNECTED) {
+        s_rt.eth_phy_link_up = false;
+        s_rt.eth_link_up = false;
+        s_rt.eth_speed_mbps = 0u;
+        exo_gw_raise_dtc(GW_DTC_ETH_W5500_LINK_DOWN, 0u, false);
+        ESP_LOGW(TAG, "W5500 LAN PHY Link DOWN (check RJ45 cable & PMODE DIP switches all OFF)");
+    } else if (event_id == ETHERNET_EVENT_START) {
+        ESP_LOGI(TAG, "W5500 Ethernet MAC+PHY started (SPI2 SCLK=21 MOSI=45 MISO=38 CS=41 INT=39 RST=40)");
+    } else if (event_id == ETHERNET_EVENT_STOP) {
+        s_rt.eth_phy_link_up = false;
+        s_rt.eth_link_up = false;
+    }
+}
+
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t event_id, void *event_data)
 {
     (void)arg;
@@ -364,6 +477,8 @@ static esp_err_t exo_init_netif_async(void)
                         TAG, "Failed to register STA IP handler");
     ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, &on_got_ip_event, NULL),
                         TAG, "Failed to register ETH IP handler");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, &on_eth_event, NULL),
+                        TAG, "Failed to register ETH PHY handler");
     ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &on_wifi_event, NULL),
                         TAG, "Failed to register Wi-Fi event handler");
 
@@ -482,7 +597,21 @@ static void interview_joined_efr32(uint16_t short_addr, const ezb_extaddr_t *dev
     write_cmd.payload.attr_field = &cie_attr;
     (void)ezb_zcl_write_attr_cmd_req(&write_cmd);
 
-    ESP_LOGI(TAG, "Queued 7 ZDO binds + 7 Configure Reporting + IAS CIE write for EFR32 node 0x%04hx", short_addr);
+    /* Bind EXO Vendor Cluster 0xFC00 (EP1) -> Coordinator EP10 */
+    ezb_zdo_bind_req_t exo_bind;
+    memset(&exo_bind, 0, sizeof(exo_bind));
+    exo_bind.dst_nwk_addr = short_addr;
+    exo_bind.field.src_addr = *dev_ieee;
+    exo_bind.field.src_ep = ZCL_EXO_MFG_ENDPOINT;
+    exo_bind.field.cluster_id = ZCL_EXO_MFG_CLUSTER_ID;
+    exo_bind.field.dst_addr_mode = 0x03u;
+    exo_bind.field.dst_addr.extended_addr = coord_ieee;
+    exo_bind.field.dst_ep = ESP_ZIGBEE_CUSTOM_GATEWAY_EP_ID;
+    exo_bind.cb = bind_req_cb;
+    exo_bind.user_ctx = (void *)(uintptr_t)ZCL_EXO_MFG_CLUSTER_ID;
+    (void)ezb_zdo_bind_req(&exo_bind);
+
+    ESP_LOGI(TAG, "Queued 8 ZDO binds (EP1-6 + 0xFC00) + 7 Configure Reporting + IAS CIE write for EFR32 node 0x%04hx", short_addr);
 }
 
 static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
@@ -557,6 +686,7 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
     } break;
     case EZB_NWK_SIGNAL_PERMIT_JOIN_STATUS: {
         uint8_t dur = *(uint8_t *)ezb_app_signal_get_params(app_signal);
+        exo_board_io_notify_permit_join(dur);
         ESP_LOGI(TAG, "Permit join status: %u s", (unsigned)dur);
     } break;
     default:
@@ -679,6 +809,59 @@ static void handle_ias_zone_status_notif(ezb_zcl_ias_zone_status_change_notif_me
     }
 }
 
+static ezb_zcl_status_t process_exo_mfg_cmd(const ezb_zcl_cmd_hdr_t *hdr,
+                                            const uint8_t           *payload,
+                                            uint16_t                 payload_len)
+{
+    if ((hdr == NULL) || (payload == NULL)) {
+        return EZB_ZCL_STATUS_INVALID_VALUE;
+    }
+    if ((hdr->cluster_id != ZCL_EXO_MFG_CLUSTER_ID) || (hdr->manuf_code != ZCL_EXO_MFG_CODE)) {
+        return EZB_ZCL_STATUS_UNSUP_CMD;
+    }
+    if (hdr->cmd_id == ZCL_EXO_CMD_EXT_TELEMETRY) {
+        zcl_exo_ext_telemetry_t ext;
+        if (zcl_exo_unpack_ext_telemetry(payload, payload_len, &ext) != 0) {
+            ESP_LOGW(TAG, "0xFC00 EXT_TELEMETRY decode/CRC error (len=%u)", (unsigned)payload_len);
+            return EZB_ZCL_STATUS_MALFORMED_CMD;
+        }
+        uint32_t now_ms = exo_gw_now_ms();
+        bool updated = false;
+        if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (zcl_efr32_on_exo_ext_telemetry(&s_rt.zcl, hdr->src_addr.u.short_addr,
+                                               &ext, hdr->lqi, hdr->rssi, now_ms) != 0) {
+                s_rt.last_efr32_short = hdr->src_addr.u.short_addr;
+                efr32_test_harness_on_rf_sample(&s_rt.test_harness, hdr->lqi, hdr->rssi);
+                updated = true;
+            }
+            xSemaphoreGive(s_rt.lock);
+        }
+        if (updated) {
+            exo_gw_clear_dtc_active(GW_DTC_EFR32_LINK_STALE);
+            exo_gw_publish_current_vitals();
+        }
+        return EZB_ZCL_STATUS_SUCCESS;
+    }
+    if (hdr->cmd_id == ZCL_EXO_CMD_ZONE_CLI_REPLY) {
+        char line[ZCL_EXO_ZONE_CLI_MAX_BYTES + 1u];
+        size_t n = (payload_len > ZCL_EXO_ZONE_CLI_MAX_BYTES) ? ZCL_EXO_ZONE_CLI_MAX_BYTES : payload_len;
+        memcpy(line, payload, n);
+        line[n] = '\0';
+        ESP_LOGI(TAG, "EFR32 0xFC00 ZONE_CLI reply: %s", line);
+        return EZB_ZCL_STATUS_SUCCESS;
+    }
+    if (hdr->cmd_id == ZCL_EXO_CMD_IR_ACK) {
+        zcl_exo_ir_ack_t ack;
+        if (zcl_exo_unpack_ir_ack(payload, payload_len, &ack) == 0) {
+            ESP_LOGI(TAG, "EFR32 0xFC00 IR_ACK seq=%u proto=%u status=%u",
+                     (unsigned)ack.seq, (unsigned)ack.protocol, (unsigned)ack.status);
+            return EZB_ZCL_STATUS_SUCCESS;
+        }
+        return EZB_ZCL_STATUS_MALFORMED_CMD;
+    }
+    return EZB_ZCL_STATUS_UNSUP_CMD;
+}
+
 static void esp_zigbee_zcl_core_action_handler(ezb_zcl_core_action_callback_id_t callback_id, void *message)
 {
     switch (callback_id) {
@@ -691,6 +874,12 @@ static void esp_zigbee_zcl_core_action_handler(ezb_zcl_core_action_callback_id_t
     case EZB_ZCL_CORE_IAS_ZONE_STATUS_CHANGE_NOTIF_CB_ID:
         handle_ias_zone_status_notif((ezb_zcl_ias_zone_status_change_notif_message_t *)message);
         break;
+    case EZB_ZCL_CORE_MANUF_SPEC_CMD_CB_ID: {
+        ezb_zcl_manuf_spec_cmd_message_t *msg = (ezb_zcl_manuf_spec_cmd_message_t *)message;
+        if (msg != NULL) {
+            msg->out.result = process_exo_mfg_cmd(msg->in.header, msg->in.payload, msg->in.payload_size);
+        }
+    } break;
     case EZB_ZCL_CORE_DEFAULT_RSP_CB_ID:
         break;
     default:
@@ -712,7 +901,7 @@ static esp_err_t create_exo_gateway_device(void)
     ezb_zcl_basic_cluster_desc_add_attr(basic_desc, EZB_ZCL_ATTR_BASIC_MODEL_IDENTIFIER_ID,
                                         (void *)ESP_MODEL_IDENTIFIER);
 
-    /* Register client clusters matching EFR32_Zigbee ZCL EP1..EP6 servers */
+    /* Register client clusters matching EFR32_Zigbee ZCL EP1..EP6 servers + EXO 0xFC00 + Smart Plug On/Off */
     ezb_af_endpoint_add_cluster_desc(
         ep_desc, ezb_zcl_occupancy_sensing_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_CLIENT));
     ezb_af_endpoint_add_cluster_desc(
@@ -723,6 +912,23 @@ static esp_err_t create_exo_gateway_device(void)
         ep_desc, ezb_zcl_ias_zone_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_CLIENT));
     ezb_af_endpoint_add_cluster_desc(
         ep_desc, ezb_zcl_on_off_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_CLIENT));
+
+    static const ezb_zcl_custom_cluster_config_t exo_custom_cfg = {
+        .cluster_id = ZCL_EXO_MFG_CLUSTER_ID,
+        .init_func = NULL,
+        .deinit_func = NULL,
+    };
+    static const ezb_zcl_custom_cluster_handlers_t exo_custom_handlers = {
+        .cluster_id = ZCL_EXO_MFG_CLUSTER_ID,
+        .cluster_role = EZB_ZCL_CLUSTER_CLIENT,
+        .check_value_cb = NULL,
+        .write_attr_cb = NULL,
+        .cmd_disc_cb = NULL,
+        .process_cmd_cb = process_exo_mfg_cmd,
+    };
+    ezb_af_endpoint_add_cluster_desc(
+        ep_desc, ezb_zcl_custom_create_cluster_desc(&exo_custom_cfg, EZB_ZCL_CLUSTER_CLIENT));
+    (void)ezb_zcl_custom_cluster_handlers_register(&exo_custom_handlers);
 
     ESP_ERROR_CHECK(ezb_af_device_add_endpoint_desc(dev_desc, ep_desc));
     ESP_ERROR_CHECK(ezb_af_device_desc_register(dev_desc));
@@ -804,6 +1010,8 @@ void app_main(void)
     esp_timer_handle_t stale_timer = NULL;
     ESP_ERROR_CHECK(esp_timer_create(&timer_args, &stale_timer));
     ESP_ERROR_CHECK(esp_timer_start_periodic(stale_timer, 1000000ULL));
+
+    ESP_ERROR_CHECK(exo_board_io_start());
 
     xTaskCreate(esp_zigbee_stack_main_task, "Zigbee_main", 8192, NULL, 5, NULL);
 }

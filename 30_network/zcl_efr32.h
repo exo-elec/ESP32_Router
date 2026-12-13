@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "00_common/sync_proto.h"
+#include "00_common/zcl_exo_mfg.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -83,6 +84,24 @@ typedef struct {
     int8_t   rssi_dbm;
     uint16_t short_addr;
     uint32_t timestamp_ms;
+
+    /* 2nd-gen extended telemetry from EXO Vendor Cluster 0xFC00 (mfg 0x1049) */
+    uint8_t  posture;            /* ZCL_EXO_POSTURE_* (0..4) */
+    uint8_t  active_zone_type;   /* 0=none, 1..8 room zone type */
+    uint8_t  has_target_xy;      /* 1 when target_x_cm/target_y_cm valid */
+    int16_t  target_x_cm;        /* ZCL_EXO_COORD_INVALID when unknown */
+    int16_t  target_y_cm;        /* ZCL_EXO_COORD_INVALID when unknown */
+    uint16_t hrv_rmssd_ms_x10;   /* 0.1 ms (0 = unavailable) */
+    uint16_t hrv_sdnn_ms_x10;    /* 0.1 ms (0 = unavailable) */
+    uint8_t  resp_pause_flag;
+    uint8_t  has_pmv;
+    int8_t   hvac_pmv_band;      /* -3..+3 when has_pmv != 0 */
+    uint8_t  co_sleep_guarded;
+    uint8_t  co_sleep_separated;
+    uint8_t  co_sleep_count;     /* 0..4 */
+    uint8_t  radar_sleeping;
+    uint8_t  radome_blocked;
+    zcl_exo_cosleeper_t co_sleepers[ZCL_EXO_MAX_CO_SLEEPERS];
 } zcl_efr32_snapshot_t;
 
 typedef struct {
@@ -111,6 +130,10 @@ typedef struct {
     uint32_t reports_ok;
     uint32_t decode_errors;
     uint32_t ias_notif_count;
+    uint32_t ext_telem_ok;
+    uint8_t  has_ext;
+    uint8_t  pad1[3];
+    zcl_exo_ext_telemetry_t raw_ext;
 } zcl_efr32_state_t;
 
 void zcl_efr32_init(zcl_efr32_state_t *st);
@@ -141,6 +164,14 @@ int zcl_efr32_on_ias_zone_notif(zcl_efr32_state_t *st,
 int zcl_efr32_on_sync_vitals(zcl_efr32_state_t *st,
                              const efr32_vitals_payload_t *v,
                              uint32_t now_ms);
+
+/* Ingest one EXO Vendor Cluster 0xFC00 EXT_TELEMETRY (0x01) payload. Returns 1 on success. */
+int zcl_efr32_on_exo_ext_telemetry(zcl_efr32_state_t *st,
+                                   uint16_t short_addr,
+                                   const zcl_exo_ext_telemetry_t *ext,
+                                   uint8_t lqi,
+                                   int8_t rssi_dbm,
+                                   uint32_t now_ms);
 
 /* Enforce 65 s fail-closed link expiry. Returns 1 if link transitioned to stale. */
 uint8_t zcl_efr32_tick(zcl_efr32_state_t *st, uint32_t now_ms);

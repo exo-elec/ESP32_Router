@@ -27,7 +27,7 @@ static const char *TAG = "EXO_WS";
 
 #define EXO_WS_MAX_CLIENTS      4
 #define EXO_WS_MAX_RX_FRAME     1024
-#define EXO_WS_MAX_TX_FRAME     768
+#define EXO_WS_MAX_TX_FRAME     1280
 
 static httpd_handle_t s_server = NULL;
 static int s_client_fds[EXO_WS_MAX_CLIENTS];
@@ -351,7 +351,7 @@ esp_err_t exo_ws_server_start(uint16_t port)
     cfg.server_port = port;
     cfg.close_fn = on_close_fd;
     cfg.max_uri_handlers = 12;
-    cfg.stack_size = 6144;
+    cfg.stack_size = 8192;
 
     esp_err_t err = httpd_start(&s_server, &cfg);
     if (err != ESP_OK) {

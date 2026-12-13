@@ -424,6 +424,89 @@ size_t ws_codec_format_vitals_json(ws_codec_state_t *ctx,
     jbuf_puts(&jb, ",\"rssi_dbm\":");
     jbuf_put_i32(&jb, (int32_t)snap->rssi_dbm);
 
+    jbuf_puts(&jb, ",\"posture\":");
+    jbuf_put_escaped_str(&jb, zcl_exo_posture_name(snap->posture));
+
+    jbuf_puts(&jb, ",\"target_x_cm\":");
+    if (snap->has_target_xy != 0u) {
+        jbuf_put_i32(&jb, (int32_t)snap->target_x_cm);
+    } else {
+        jbuf_puts(&jb, "null");
+    }
+
+    jbuf_puts(&jb, ",\"target_y_cm\":");
+    if (snap->has_target_xy != 0u) {
+        jbuf_put_i32(&jb, (int32_t)snap->target_y_cm);
+    } else {
+        jbuf_puts(&jb, "null");
+    }
+
+    jbuf_puts(&jb, ",\"active_zone_type\":");
+    jbuf_put_u32(&jb, (uint32_t)snap->active_zone_type);
+
+    jbuf_puts(&jb, ",\"hrv_rmssd_ms\":");
+    if (snap->hrv_rmssd_ms_x10 > 0u) {
+        jbuf_put_fixed1_u16(&jb, snap->hrv_rmssd_ms_x10);
+    } else {
+        jbuf_puts(&jb, "null");
+    }
+
+    jbuf_puts(&jb, ",\"hrv_sdnn_ms\":");
+    if (snap->hrv_sdnn_ms_x10 > 0u) {
+        jbuf_put_fixed1_u16(&jb, snap->hrv_sdnn_ms_x10);
+    } else {
+        jbuf_puts(&jb, "null");
+    }
+
+    jbuf_puts(&jb, ",\"resp_pause_flag\":");
+    jbuf_put_bool(&jb, snap->resp_pause_flag);
+
+    jbuf_puts(&jb, ",\"hvac_pmv_band\":");
+    if (snap->has_pmv != 0u) {
+        jbuf_put_i32(&jb, (int32_t)snap->hvac_pmv_band);
+    } else {
+        jbuf_puts(&jb, "null");
+    }
+
+    jbuf_puts(&jb, ",\"radar_sleeping\":");
+    jbuf_put_bool(&jb, snap->radar_sleeping);
+
+    jbuf_puts(&jb, ",\"radome_blocked\":");
+    jbuf_put_bool(&jb, snap->radome_blocked);
+
+    jbuf_puts(&jb, ",\"co_sleep_guarded\":");
+    jbuf_put_bool(&jb, snap->co_sleep_guarded);
+
+    jbuf_puts(&jb, ",\"co_sleep_separated\":");
+    jbuf_put_bool(&jb, snap->co_sleep_separated);
+
+    jbuf_puts(&jb, ",\"co_sleepers\":[");
+    {
+        uint8_t ci;
+        uint8_t ccnt = (snap->co_sleep_count <= ZCL_EXO_MAX_CO_SLEEPERS)
+            ? snap->co_sleep_count : (uint8_t)ZCL_EXO_MAX_CO_SLEEPERS;
+        for (ci = 0u; ci < ccnt; ci++) {
+            const zcl_exo_cosleeper_t *cs = &snap->co_sleepers[ci];
+            if (ci > 0u) {
+                jbuf_putc(&jb, ',');
+            }
+            jbuf_puts(&jb, "{\"occupied\":");
+            jbuf_put_bool(&jb, cs->occupied);
+            jbuf_puts(&jb, ",\"heart_rate_bpm\":");
+            jbuf_put_u32(&jb, (uint32_t)cs->hr_bpm);
+            jbuf_puts(&jb, ",\"respiration_rate_rpm\":");
+            jbuf_put_u32(&jb, (uint32_t)cs->rr_rpm);
+            jbuf_puts(&jb, ",\"vital_state\":");
+            jbuf_put_escaped_str(&jb, zcl_efr32_vital_state_name(cs->vital_state));
+            jbuf_puts(&jb, ",\"posture\":");
+            jbuf_put_escaped_str(&jb, zcl_exo_posture_name(cs->posture));
+            jbuf_puts(&jb, ",\"spatially_separated\":");
+            jbuf_put_bool(&jb, cs->spatially_separated);
+            jbuf_putc(&jb, '}');
+        }
+    }
+    jbuf_putc(&jb, ']');
+
     jbuf_putc(&jb, '}');
 
     if (jb.overflow != 0u) {

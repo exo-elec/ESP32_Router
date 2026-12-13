@@ -56,3 +56,18 @@
   - Live `ESP32_HOST` `health --sync-time`: `framed=True`, `frames_ok=16`, `crc_err=0`, `seq_gaps=0`, **`boot=#3 upgrades=1`** (proved live A/B NVS `0.2.0 -> 0.3.0` upgrade tracking!), live `ESP32-H2` RCP string returned via `0x02 GET_VERSION`.
   - Live `zcl-sim 1 64.5 14.0 92 3 --ias 0x0001` bench loopback: verified bit-exact parity between Stream 1 32 B `sync_proto` v2 (`0xCA 0x5E`, CRC-16) and `0x1B GET_ZCL` `EFR32_Flutter` JSON.
   - Live `monitor`, lossless `record`, offline `replay` (`2334` raw bytes, `5` frames, `0` CRC errors, `0` seq gaps), and binary `0x19 CLEAN_REBOOT` (`boot_count: 3 -> 4`, `reset_reason="SW"`, `0` DTCs) all passed on hardware.
+
+## 2026-12-13 — EXO `0xFC00` 2nd-Gen Bridge, Smart Plug `0x0006`, S3→H2 `D10/D11` LEDs, W5500 LAN PHY & `vx.y.z` Policy (`v0.4.0`)
+
+- **EXO Vendor ZCL Cluster `0xFC00` (mfg `0x1049`, EP1) & Smart Plug `0x0006` (`00_common/zcl_exo_mfg.{h,c}`, `30_network/zcl_efr32.{h,c}`, `60_presentation/ws_json_codec.c`, `firmware/zigbee_gateway/`):**
+  - Added byte-identical strict-C89 zero-heap `zcl_exo_mfg.{h,c}` + `tests/golden/zcl_exo_mfg_golden.json` (`9/9` files locked byte-identically with `EFR32_Zigbee`), fail-closed `zcl_efr32_snapshot()` coercion, full 2nd-gen `EFR32_Flutter` `VitalsReading.fromJson()` fields, Zigbee Smart Plug `On/Off (0x0006)` (`plug` CLI + USB2 TLV `0x1C`), `zcl-ext-sim` bench loopback, and untruncated `rcp_version[80]`.
+  - Enforced cross-repo `vx.y.z` compatibility (`ESP32_HOST` ↔ `ESP32_Router` share exact `x.y = 0.4`, independent `z` patches).
+- **Hardware V1.2 LED & LAN Pinmux Fix (`00_common/board_pins.h`, `docs/hardware/PINS.md`, `firmware/rcp_h2/`, `firmware/zigbee_gateway/main/exo_board_io.{h,c}`):**
+  - Audited official V1.2 schematics confirming `D9` Red is hardwired to `3V3` and `D10` Green (`H2_GPIO22`) / `D11` Blue (`H2_GPIO25`) are wired to `ESP32-H2` (zero LEDs on `ESP32-S3`).
+  - Wired populated `0 Ω` bridges `R18` (`S3_GPIO6 → H2_GPIO12 → D10 Green`) and `R19` (`S3_GPIO5 → H2_GPIO4 → D11 Blue`), built self-contained `firmware/rcp_h2/` with 2× boot blink POST + 25 ms mirror (`CONFIG_RCP_SRC_DIR="${CMAKE_SOURCE_DIR}/../rcp_h2/build"`), added `exo_board_io` live patterns + `SW4 BOOT2 (GPIO0)` short/long press + `led <auto|on|off|blink>` CLI.
+  - Lowered W5500 Sub-Ethernet SPI2 clock `36 MHz → 20 MHz` and registered `ETH_EVENT` PHY link/speed/duplex tracking (`net-status` + `GW_DTC_ETH_W5500_LINK_DOWN`).
+- **Verification & Live `COM12` Hardware Proof (`v0.4.0` flashed without erase via USB2):**
+  - `python3 tools/run_checks.py`: **ALL PASSED (`28/28` mutants killed, `0` survivors, `9/9` EFR32 parity, `ESP32_HOST x.y=0.4` matched)**.
+  - `idf.py build`: `firmware/rcp_h2/build/esp_ot_rcp.bin` (`0x338c0` B, 80% free) packed into `exo_zigbee_gateway.bin` (`0x12b6b0` B, 53% free) + `rcp_fw.bin`.
+  - Flashed `COM12` via `python3 -m esp32_host --port COM12 flash zigbee`: `AUTO_UPDATE_RCP` automatically updated `ESP32-H2` (`openthread-esp32/b774170f-b678a4f; esp32h2;  2026-12-13 11:36:42 UTC`, untruncated), incremented A/B NVS `upgrades=2` (`boot=#6`, `reset=SW`), verified `led blink` / `led auto` (`ESP_OK`), `net-status` W5500 PHY tracking, full `0xFC00` `zcl-ext-sim` → `vitals` JSON, and `0` CRC errors / `0` seq gaps.
+  - Updated `README.md` across `ESP32_Router`, `ESP32_HOST`, and `EFR32_Zigbee` to FrogPilot style with Mermaid dual-ESP & software-separation diagrams.

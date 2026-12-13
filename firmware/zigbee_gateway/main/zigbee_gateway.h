@@ -18,6 +18,7 @@
 #include "00_common/dtc.h"
 #include "00_common/fw_version.h"
 #include "00_common/persist_store.h"
+#include "00_common/zcl_exo_mfg.h"
 #include "10_phy/bsp_s3h2_v12.h"
 #include "20_datalink/efr32_uart_mux.h"
 #include "30_network/zcl_efr32.h"
@@ -108,8 +109,11 @@ typedef struct {
     uint8_t              channel;
     bool                 network_formed;
     bool                 rcp_ready;
+    bool                 eth_phy_link_up;
     bool                 eth_link_up;
     bool                 wifi_link_up;
+    uint16_t             eth_speed_mbps;
+    bool                 eth_full_duplex;
 } exo_gw_runtime_t;
 
 exo_gw_runtime_t *exo_gw_get_runtime(void);
@@ -126,3 +130,6 @@ void exo_gw_clean_reboot(void);
 size_t exo_gw_format_info_json(char *out, size_t cap);
 size_t exo_gw_format_diag_json(char *out, size_t cap);
 size_t exo_gw_format_debug_json(char *out, size_t cap);
+esp_err_t exo_gw_send_plug_onoff(uint16_t short_addr, uint8_t dst_ep, uint8_t cmd);
+esp_err_t exo_gw_send_exo_zone_cli(uint16_t short_addr, const char *ascii_line);
+esp_err_t exo_gw_send_exo_ir_tx(uint16_t short_addr, const zcl_exo_ir_tx_t *ir);

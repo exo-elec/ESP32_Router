@@ -30,9 +30,13 @@ extern "C" {
 #define BOARD_PIN_S3_RCP_UART_RX     17u  /* R16 <- H2_TXD0 (GPIO24), Spinel UART1 RX */
 #define BOARD_PIN_S3_RCP_UART_TX     18u  /* R17 -> H2_RXD0 (GPIO23), Spinel UART1 TX */
 
-#define BOARD_PIN_S3_RCP_RSV0        6u   /* R18 <-> H2_GPIO12 (reserved) */
-#define BOARD_PIN_S3_RCP_RSV1        5u   /* R19 <-> H2_GPIO4  (reserved) */
-#define BOARD_PIN_S3_RCP_RSV2        4u   /* R20 <-> H2_GPIO5  (reserved) */
+#define BOARD_PIN_S3_RCP_RSV0        6u   /* R18 <-> H2_GPIO12: S3->H2 D10 GREEN LED control */
+#define BOARD_PIN_S3_RCP_RSV1        5u   /* R19 <-> H2_GPIO4 : S3->H2 D11 BLUE LED control */
+#define BOARD_PIN_S3_RCP_RSV2        4u   /* R20 <-> H2_GPIO5 : reserved inter-chip GPIO */
+
+/* Semantic aliases for S3->H2 real-time LED control across populated 0R bridges R18/R19 */
+#define BOARD_PIN_S3_LED_GREEN_CTRL  BOARD_PIN_S3_RCP_RSV0
+#define BOARD_PIN_S3_LED_BLUE_CTRL   BOARD_PIN_S3_RCP_RSV1
 
 #define BOARD_PIN_S3_PTA_REQ         12u  /* R23 <-> H2_GPIO0 (RF coex request / opt SPI SCLK) */
 #define BOARD_PIN_S3_PTA_PRIO        10u  /* R21 <-> H2_GPIO2 (RF coex priority / opt SPI CS) */
@@ -43,8 +47,10 @@ extern "C" {
 #define BOARD_PIN_H2_UART_TX         24u  /* H2_TXD0 -> S3_GPIO17 */
 #define BOARD_PIN_H2_UART_RX         23u  /* H2_RXD0 <- S3_GPIO18 */
 #define BOARD_PIN_H2_BOOT            9u   /* SW1 BOOT1 <- S3_GPIO8 */
-#define BOARD_PIN_H2_LED_GREEN       22u  /* D10 optional green LED (active-low) */
-#define BOARD_PIN_H2_LED_BLUE        25u  /* D11 optional blue LED (active-low) */
+#define BOARD_PIN_H2_LED_GREEN_IN    12u  /* R18 <- S3_GPIO6 (mirrors to D10 GREEN LED) */
+#define BOARD_PIN_H2_LED_BLUE_IN     4u   /* R19 <- S3_GPIO5 (mirrors to D11 BLUE LED) */
+#define BOARD_PIN_H2_LED_GREEN       22u  /* D10 green status LED (active-low via R10 1k) */
+#define BOARD_PIN_H2_LED_BLUE        25u  /* D11 blue status LED (active-low via R12 1k) */
 #define BOARD_PIN_H2_USB_DN          26u  /* USB1 (J1) native USB-Serial-JTAG D- */
 #define BOARD_PIN_H2_USB_DP          27u  /* USB1 (J1) native USB-Serial-JTAG D+ */
 

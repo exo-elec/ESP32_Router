@@ -21,6 +21,7 @@
 #include "00_common/host_frame.h"
 #include "00_common/persist_store.h"
 #include "00_common/sync_proto.h"
+#include "00_common/zcl_exo_mfg.h"
 #include "10_phy/bsp_s3h2_v12.h"
 #include "20_datalink/efr32_uart_mux.h"
 #include "20_datalink/usb_host_link.h"
@@ -436,7 +437,7 @@ static int test_ws_json_and_hil_harness(void)
     ws_codec_state_t ws;
     efr32_test_harness_t th;
     efr32_test_verdict_t verdict;
-    char buf[768];
+    char buf[1280];
     size_t n;
     uint8_t b1[1];
     uint8_t b2[2];
@@ -665,7 +666,7 @@ static int dump_samples(int mode)
     efr32_uart_mux_rx_t rx;
     ws_codec_state_t ws;
     efr32_test_harness_t th;
-    char out[768];
+    char out[1280];
     uint8_t b1[1];
     uint8_t b2[2];
     uint8_t b4[4];
@@ -1037,6 +1038,153 @@ static int test_usb_host_link_and_flutter_cmds(void)
     return 0;
 }
 
+static int verify_zcl_exo_mfg_golden(const char *path)
+{
+    FILE *fp;
+    char text[4096];
+    size_t nread;
+    const char *sec;
+    const char *p;
+    const char *q1;
+    const char *q2;
+    char hex_buf[128];
+    uint8_t raw[64];
+    size_t raw_len = 0u;
+    uint8_t repack[64];
+    zcl_exo_ext_telemetry_t ext;
+    zcl_exo_ir_tx_t ir;
+
+    fp = fopen(path, "rb");
+    CHECK(fp != NULL);
+    nread = fread(text, 1u, sizeof(text) - 1u, fp);
+    fclose(fp);
+    text[nread] = '\0';
+
+    sec = strstr(text, "\"ext_telemetry\"");
+    CHECK(sec != NULL);
+    p = strstr(sec, "\"wire_hex\"");
+    CHECK(p != NULL);
+    q1 = strchr(p + 10, '"');
+    CHECK(q1 != NULL);
+    q1++;
+    q2 = strchr(q1, '"');
+    CHECK((q2 != NULL) && ((size_t)(q2 - q1) < sizeof(hex_buf)));
+    memcpy(hex_buf, q1, (size_t)(q2 - q1));
+    hex_buf[q2 - q1] = '\0';
+    CHECK(hex_to_bytes(hex_buf, raw, sizeof(raw), &raw_len) == 0);
+    CHECK(raw_len == ZCL_EXO_EXT_TELEM_BYTES);
+    CHECK(zcl_exo_unpack_ext_telemetry(raw, raw_len, &ext) == 0);
+    CHECK((ext.posture == ZCL_EXO_POSTURE_LYING) && (ext.target_x_cm == -45) && (ext.target_y_cm == 185));
+    CHECK((ext.hrv_rmssd_ms_x10 == 425u) && (ext.hrv_sdnn_ms_x10 == 610u) && (ext.hvac_pmv_band == -1));
+    CHECK(zcl_exo_pack_ext_telemetry(&ext, repack) == 0);
+    CHECK(memcmp(raw, repack, ZCL_EXO_EXT_TELEM_BYTES) == 0);
+
+    sec = strstr(text, "\"ir_tx\"");
+    CHECK(sec != NULL);
+    p = strstr(sec, "\"wire_hex\"");
+    CHECK(p != NULL);
+    q1 = strchr(p + 10, '"');
+    CHECK(q1 != NULL);
+    q1++;
+    q2 = strchr(q1, '"');
+    CHECK((q2 != NULL) && ((size_t)(q2 - q1) < sizeof(hex_buf)));
+    memcpy(hex_buf, q1, (size_t)(q2 - q1));
+    hex_buf[q2 - q1] = '\0';
+    CHECK(hex_to_bytes(hex_buf, raw, sizeof(raw), &raw_len) == 0);
+    CHECK(raw_len == ZCL_EXO_IR_TX_BYTES);
+    CHECK(zcl_exo_unpack_ir_tx(raw, raw_len, &ir) == 0);
+    CHECK((ir.seq == 7u) && (ir.protocol == 2u) && (ir.temp_c == 24u) && (ir.code == 299509504UL));
+    CHECK(zcl_exo_pack_ir_tx(&ir, repack) == 0);
+    CHECK(memcmp(raw, repack, ZCL_EXO_IR_TX_BYTES) == 0);
+
+    printf("PASS: zcl_exo_mfg_golden.json verified (0xFC00 ext_telemetry + ir_tx)\n");
+    return 0;
+}
+
+static int test_zcl_exo_mfg_and_ext_fail_closed(void)
+{
+    zcl_exo_ext_telemetry_t in;
+    zcl_exo_ext_telemetry_t out;
+    uint8_t wire[ZCL_EXO_EXT_TELEM_BYTES];
+    uint8_t cli_wire[ZCL_EXO_ZONE_CLI_MAX_BYTES];
+    zcl_efr32_state_t zcl;
+    zcl_efr32_snapshot_t snap;
+    ws_codec_state_t ws;
+    char jbuf[1280];
+    uint8_t b1[1];
+    uint8_t b4[4];
+
+    memset(&in, 0, sizeof(in));
+    in.flags = (uint8_t)(ZCL_EXO_FLAG_TARGET_XY_VALID | ZCL_EXO_FLAG_PMV_VALID |
+                         ZCL_EXO_FLAG_CO_SLEEP_GUARDED | ZCL_EXO_FLAG_CO_SLEEP_SEPARATED |
+                         ZCL_EXO_FLAG_RESP_PAUSE);
+    in.posture = ZCL_EXO_POSTURE_LYING;
+    in.active_zone_type = 1u;
+    in.state_confidence = 90u;
+    in.hvac_pmv_band = -1;
+    in.target_x_cm = -45;
+    in.target_y_cm = 185;
+    in.hrv_rmssd_ms_x10 = 425u;
+    in.hrv_sdnn_ms_x10 = 610u;
+    in.ddisp_um_x10 = 1850;
+    in.co_sleep_count = 2u;
+    in.branch_id = 2u;
+    in.co_sleepers[0].occupied = 1u;
+    in.co_sleepers[0].hr_bpm = 62u;
+    in.co_sleepers[0].rr_rpm = 14u;
+    in.co_sleepers[0].vital_state = VITAL_STATE_DEEP;
+    in.co_sleepers[0].posture = ZCL_EXO_POSTURE_LYING;
+    in.co_sleepers[0].spatially_separated = 1u;
+    in.co_sleepers[1].occupied = 1u;
+    in.co_sleepers[1].hr_bpm = 68u;
+    in.co_sleepers[1].rr_rpm = 15u;
+    in.co_sleepers[1].vital_state = VITAL_STATE_LIGHT;
+    in.co_sleepers[1].posture = ZCL_EXO_POSTURE_LYING;
+    in.co_sleepers[1].spatially_separated = 1u;
+
+    CHECK(zcl_exo_pack_ext_telemetry(&in, wire) == 0);
+    CHECK(zcl_exo_unpack_ext_telemetry(wire, sizeof(wire), &out) == 0);
+    wire[ZCL_EXO_EXT_TELEM_BYTES - 1u] ^= 0x80u;
+    CHECK(zcl_exo_unpack_ext_telemetry(wire, sizeof(wire), &out) < 0);
+    CHECK(zcl_exo_pack_zone_cli("\001bad", cli_wire, sizeof(cli_wire)) == 0u);
+    CHECK(zcl_exo_pack_zone_cli("FLASH ZONES\n", cli_wire, sizeof(cli_wire)) == 11u);
+
+    /* Occupied + high quality -> full 2nd-gen telemetry serialized to Flutter JSON */
+    zcl_efr32_init(&zcl);
+    ws_codec_init(&ws);
+    b1[0] = 1u;
+    CHECK(zcl_efr32_on_report_attr(&zcl, 0x2201u, 1u, ZCL_EFR32_CLUSTER_OCCUPANCY, 0x0000u, b1, 1u, 220u, -45, 1000UL) == 1);
+    wr_f32_le(b4, 92.0f);
+    CHECK(zcl_efr32_on_report_attr(&zcl, 0x2201u, 3u, ZCL_EFR32_CLUSTER_ANALOG_IN, 0x0055u, b4, 4u, 220u, -45, 1010UL) == 1);
+    CHECK(zcl_efr32_on_exo_ext_telemetry(&zcl, 0x2201u, &out, 220u, -45, 1020UL) == 1);
+    zcl_efr32_snapshot(&zcl, &snap);
+    CHECK((snap.posture == ZCL_EXO_POSTURE_LYING) && (snap.has_target_xy == 1u));
+    CHECK((snap.hrv_rmssd_ms_x10 == 425u) && (snap.hrv_sdnn_ms_x10 == 610u) && (snap.resp_pause_flag == 1u));
+    CHECK((snap.has_pmv == 1u) && (snap.hvac_pmv_band == -1) && (snap.co_sleep_count == 2u));
+    CHECK(ws_codec_format_vitals_json(&ws, &snap, jbuf, sizeof(jbuf)) > 0u);
+    CHECK(strstr(jbuf, "\"posture\":\"Lying\"") != NULL);
+    CHECK(strstr(jbuf, "\"target_x_cm\":-45") != NULL);
+    CHECK(strstr(jbuf, "\"hrv_rmssd_ms\":42.5") != NULL);
+    CHECK(strstr(jbuf, "\"hvac_pmv_band\":-1") != NULL);
+    CHECK(strstr(jbuf, "\"co_sleepers\":[{") != NULL);
+
+    /* Low quality (< 25%) -> MUST withhold HRV and resp_pause_flag */
+    wr_f32_le(b4, 15.0f);
+    CHECK(zcl_efr32_on_report_attr(&zcl, 0x2201u, 3u, ZCL_EFR32_CLUSTER_ANALOG_IN, 0x0055u, b4, 4u, 220u, -45, 1030UL) == 1);
+    zcl_efr32_snapshot(&zcl, &snap);
+    CHECK((snap.hrv_rmssd_ms_x10 == 0u) && (snap.hrv_sdnn_ms_x10 == 0u) && (snap.resp_pause_flag == 0u));
+
+    /* Unoccupied -> MUST fail closed: posture UNKNOWN, no target_xy, no co_sleepers, HRV=0 */
+    b1[0] = 0u;
+    CHECK(zcl_efr32_on_report_attr(&zcl, 0x2201u, 1u, ZCL_EFR32_CLUSTER_OCCUPANCY, 0x0000u, b1, 1u, 220u, -45, 1040UL) == 1);
+    zcl_efr32_snapshot(&zcl, &snap);
+    CHECK((snap.posture == ZCL_EXO_POSTURE_UNKNOWN) && (snap.has_target_xy == 0u));
+    CHECK((snap.target_x_cm == ZCL_EXO_COORD_INVALID) && (snap.co_sleep_count == 0u));
+    CHECK((snap.has_pmv == 1u) && (snap.hvac_pmv_band == -1)); /* room PMV persists when empty */
+
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if ((argc == 3) && (strcmp(argv[1], "--verify-sync-golden") == 0)) {
@@ -1044,6 +1192,9 @@ int main(int argc, char **argv)
     }
     if ((argc == 3) && (strcmp(argv[1], "--verify-host-frame-golden") == 0)) {
         return verify_host_frame_golden(argv[2]);
+    }
+    if ((argc == 3) && (strcmp(argv[1], "--verify-zcl-exo-mfg-golden") == 0)) {
+        return verify_zcl_exo_mfg_golden(argv[2]);
     }
     if ((argc == 2) && (strcmp(argv[1], "--dump-vitals-json") == 0)) {
         return dump_samples(1);
@@ -1058,7 +1209,8 @@ int main(int argc, char **argv)
     CHECK(test_ws_json_and_hil_harness() == 0);
     CHECK(test_dtc_debug_and_persist() == 0);
     CHECK(test_usb_host_link_and_flutter_cmds() == 0);
+    CHECK(test_zcl_exo_mfg_and_ext_fail_closed() == 0);
 
-    printf("PASS: test_gateway_core (BSP V1.2, UART mux, ZCL EP1-6 fail-closed, WS JSON, 7-gate HIL, DTC/Persist/Debug, USB host_frame)\n");
+    printf("PASS: test_gateway_core (BSP V1.2, UART mux, ZCL EP1-6 + 0xFC00 fail-closed, WS JSON, 7-gate HIL, DTC/Persist/Debug, USB host_frame)\n");
     return 0;
 }

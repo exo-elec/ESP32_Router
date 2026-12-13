@@ -2,13 +2,18 @@
  * Project      : ESP32_Router (dev/S3H2)
  * Layer        : 00_common
  * File         : 00_common/fw_version.h
- * Version      : 0.2.0
+ * Version      : 0.4.0
  *
  * Brief description:
  * Single source of truth for firmware semantic version, packed 16-bit version code (matching
  * C2000_RADAR bit layout: [15:12]=major, [11:6]=minor, [5:0]=patch), monotonic hex-BCD build
- * stamp, board identity defaults, and persistent record schema versions. Pure compile-time
- * constants -- zero RAM, zero build-flag drift.
+ * stamp, board identity defaults, and persistent record schema versions.
+ *
+ * Cross-repo version contract:
+ *   ESP32_Router firmware and ESP32_HOST MUST share the same MAJOR.MINOR (x.y, currently 0.4)
+ *   for wire/protocol compatibility, while PATCH (z) advances independently on either side.
+ *
+ * Pure compile-time constants -- zero RAM, zero build-flag drift.
  *
  * Copyright (c) 2026 EXO-ELEC contributors
  * SPDX-License-Identifier: MIT
@@ -17,9 +22,9 @@
 #define EXO_S3H2_FW_VERSION_H
 
 #define ESP32_ROUTER_FW_VER_MAJOR      0u
-#define ESP32_ROUTER_FW_VER_MINOR      3u
+#define ESP32_ROUTER_FW_VER_MINOR      4u
 #define ESP32_ROUTER_FW_VER_PATCH      0u
-#define ESP32_ROUTER_FW_VER_STR        "0.3.0"
+#define ESP32_ROUTER_FW_VER_STR        "0.4.0"
 
 /* Packed 16-bit semantic version (exact C2000_RADAR layout: [15:12]=maj, [11:6]=min, [5:0]=patch). */
 #define ESP32_ROUTER_FW_VER_PACKED \
