@@ -14,7 +14,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include "00_common/debug_monitor.h"
+#include "00_common/dtc.h"
 #include "00_common/fw_version.h"
+#include "00_common/persist_store.h"
 #include "10_phy/bsp_s3h2_v12.h"
 #include "20_datalink/efr32_uart_mux.h"
 #include "30_network/zcl_efr32.h"
@@ -95,13 +98,18 @@
 
 typedef struct {
     SemaphoreHandle_t    lock;
+    gw_persist_state_t   persist;
     zcl_efr32_state_t    zcl;
     efr32_uart_mux_t     uart_mux;
     ws_codec_state_t     ws_codec;
     efr32_test_harness_t test_harness;
     uint16_t             pan_id;
+    uint16_t             last_efr32_short;
     uint8_t              channel;
     bool                 network_formed;
+    bool                 rcp_ready;
+    bool                 eth_link_up;
+    bool                 wifi_link_up;
 } exo_gw_runtime_t;
 
 exo_gw_runtime_t *exo_gw_get_runtime(void);
@@ -109,3 +117,12 @@ uint32_t exo_gw_now_ms(void);
 esp_err_t exo_gw_open_permit_join(uint8_t seconds);
 esp_err_t exo_gw_wifi_connect(const char *ssid, const char *password);
 void exo_gw_publish_current_vitals(void);
+void exo_gw_raise_dtc(uint16_t code, uint16_t detail, bool critical);
+void exo_gw_clear_dtc_active(uint16_t code);
+esp_err_t exo_gw_clear_all_dtcs(void);
+esp_err_t exo_gw_sync_utc(uint32_t unix_utc_s);
+esp_err_t exo_gw_save_persist(void);
+void exo_gw_clean_reboot(void);
+size_t exo_gw_format_info_json(char *out, size_t cap);
+size_t exo_gw_format_diag_json(char *out, size_t cap);
+size_t exo_gw_format_debug_json(char *out, size_t cap);

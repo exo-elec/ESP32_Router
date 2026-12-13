@@ -7,6 +7,9 @@ import tempfile
 from pathlib import Path
 
 SRCS = [
+    '00_common/dtc.c',
+    '00_common/debug_monitor.c',
+    '00_common/persist_store.c',
     '00_common/sync_proto.c',
     '00_common/host_frame.c',
     '10_phy/bsp_s3h2_v12.c',

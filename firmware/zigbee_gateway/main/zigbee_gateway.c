@@ -16,6 +16,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "mdns.h"
@@ -39,6 +40,7 @@
 #include "ezbee/zcl/cluster/occupancy_sensing_desc.h"
 #include "ezbee/zcl/cluster/on_off_desc.h"
 
+#include "exo_persist_nvs.h"
 #include "exo_uart_bench.h"
 #include "exo_ws_server.h"
 #include "zigbee_gateway.h"
@@ -62,15 +64,127 @@ void exo_gw_publish_current_vitals(void)
     char json_buf[640];
     size_t len = 0;
     zcl_efr32_snapshot_t snap;
+    int64_t t0 = esp_timer_get_time();
 
     if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
         zcl_efr32_snapshot(&s_rt.zcl, &snap);
         len = ws_codec_format_vitals_json(&s_rt.ws_codec, &snap, json_buf, sizeof(json_buf));
         xSemaphoreGive(s_rt.lock);
     }
+    gw_prof_record_us(GW_PROF_SLOT_WS_FORMAT, (uint32_t)(esp_timer_get_time() - t0));
     if (len > 0) {
+        int64_t t1 = esp_timer_get_time();
         exo_ws_server_broadcast_text(json_buf, len);
+        gw_prof_record_us(GW_PROF_SLOT_WS_BROADCAST, (uint32_t)(esp_timer_get_time() - t1));
+        g_gw_debug_monitor.ws_tx_seq++;
     }
+}
+
+void exo_gw_raise_dtc(uint16_t code, uint16_t detail, bool critical)
+{
+    bool changed = false;
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        uint16_t boot_mod = (uint16_t)(s_rt.persist.life.boot_count & 0xFFUL);
+        changed = (gw_dtc_raise(s_rt.persist.diag.dtc_words, code, detail,
+                                boot_mod, critical ? 1u : 0u) != 0u);
+        if (changed) {
+            (void)exo_persist_nvs_save_diag(&s_rt.persist);
+        }
+        xSemaphoreGive(s_rt.lock);
+    }
+}
+
+void exo_gw_clear_dtc_active(uint16_t code)
+{
+    bool changed = false;
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        changed = (gw_dtc_clear_active(s_rt.persist.diag.dtc_words, code) != 0u);
+        if (changed) {
+            (void)exo_persist_nvs_save_diag(&s_rt.persist);
+        }
+        xSemaphoreGive(s_rt.lock);
+    }
+}
+
+esp_err_t exo_gw_clear_all_dtcs(void)
+{
+    esp_err_t err = ESP_FAIL;
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+        gw_dtc_clear_all(s_rt.persist.diag.dtc_words);
+        err = exo_persist_nvs_save_diag(&s_rt.persist);
+        xSemaphoreGive(s_rt.lock);
+    }
+    return err;
+}
+
+esp_err_t exo_gw_sync_utc(uint32_t unix_utc_s)
+{
+    esp_err_t err = ESP_ERR_INVALID_ARG;
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+        if (gw_persist_sync_utc(&s_rt.persist, unix_utc_s) != 0u) {
+            err = exo_persist_nvs_save_life(&s_rt.persist);
+        }
+        xSemaphoreGive(s_rt.lock);
+    }
+    return err;
+}
+
+esp_err_t exo_gw_save_persist(void)
+{
+    esp_err_t err = ESP_FAIL;
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+        err = exo_persist_nvs_save_all(&s_rt.persist);
+        xSemaphoreGive(s_rt.lock);
+    }
+    return err;
+}
+
+void exo_gw_clean_reboot(void)
+{
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+        gw_persist_mark_clean_shutdown(&s_rt.persist, exo_gw_now_ms() / 1000UL);
+        (void)exo_persist_nvs_save_life(&s_rt.persist);
+        xSemaphoreGive(s_rt.lock);
+    }
+    ESP_LOGI(TAG, "Clean shutdown persisted; rebooting ESP32-S3...");
+    vTaskDelay(pdMS_TO_TICKS(150));
+    esp_restart();
+}
+
+size_t exo_gw_format_info_json(char *out, size_t cap)
+{
+    size_t len = 0;
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        len = gw_persist_format_info_json(&s_rt.persist, exo_gw_now_ms() / 1000UL, out, cap);
+        xSemaphoreGive(s_rt.lock);
+    }
+    return len;
+}
+
+size_t exo_gw_format_diag_json(char *out, size_t cap)
+{
+    size_t len = 0;
+    if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        len = gw_persist_format_diag_json(&s_rt.persist, out, cap);
+        xSemaphoreGive(s_rt.lock);
+    }
+    return len;
+}
+
+size_t exo_gw_format_debug_json(char *out, size_t cap)
+{
+    gw_debug_monitor_t mon;
+    uint32_t prof_l[GW_PROF_SLOTS];
+    uint32_t prof_m[GW_PROF_SLOTS];
+
+    if (gw_debug_monitor_read_coherent(&mon, 8u) == 0u) {
+        return 0;
+    }
+    for (uint16_t i = 0; i < GW_PROF_SLOTS; i++) {
+        prof_l[i] = g_gw_prof_last_us[i];
+        prof_m[i] = g_gw_prof_max_us[i];
+    }
+    return gw_persist_format_debug_json(&mon, prof_l, prof_m, out, cap);
 }
 
 esp_err_t exo_gw_open_permit_join(uint8_t seconds)
@@ -88,15 +202,54 @@ esp_err_t exo_gw_open_permit_join(uint8_t seconds)
 static void stale_check_timer_cb(void *arg)
 {
     (void)arg;
+    int64_t t0 = esp_timer_get_time();
+    uint32_t now_ms = exo_gw_now_ms();
     bool became_stale = false;
+    zcl_efr32_snapshot_t snap;
+    gw_dtc_status_t dstat;
+
+    memset(&snap, 0, sizeof(snap));
+    memset(&dstat, 0, sizeof(dstat));
+    gw_debug_monitor_count_loop();
+
     if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        became_stale = (zcl_efr32_tick(&s_rt.zcl, exo_gw_now_ms()) != 0u);
+        became_stale = (zcl_efr32_tick(&s_rt.zcl, now_ms) != 0u);
+        zcl_efr32_snapshot(&s_rt.zcl, &snap);
+        gw_dtc_get_status(s_rt.persist.diag.dtc_words, &dstat);
+
+        gw_debug_monitor_begin();
+        g_gw_debug_monitor.zcl_rx_seq          = s_rt.zcl.reports_ok;
+        g_gw_debug_monitor.uart_rx_seq         = s_rt.uart_mux.sync_frames_ok + s_rt.uart_mux.hf_frames_ok;
+        g_gw_debug_monitor.pub_tick_ms         = now_ms;
+        g_gw_debug_monitor.free_heap_bytes     = (uint32_t)esp_get_free_heap_size();
+        g_gw_debug_monitor.min_free_heap_bytes = (uint32_t)esp_get_minimum_free_heap_size();
+        g_gw_debug_monitor.zb_pan_id           = s_rt.pan_id;
+        g_gw_debug_monitor.efr32_short_addr    = s_rt.last_efr32_short;
+        g_gw_debug_monitor.dtc_active_mask     = dstat.active_mask;
+        g_gw_debug_monitor.dtc_latched_mask    = dstat.latched_mask;
+        g_gw_debug_monitor.hr_bpm_x10          = snap.hr_bpm_x10;
+        g_gw_debug_monitor.rr_rpm_x10          = snap.rr_rpm_x10;
+        g_gw_debug_monitor.zb_formed           = s_rt.network_formed ? 1u : 0u;
+        g_gw_debug_monitor.zb_channel          = s_rt.channel;
+        g_gw_debug_monitor.rcp_ready           = s_rt.rcp_ready ? 1u : 0u;
+        g_gw_debug_monitor.eth_link_up         = s_rt.eth_link_up ? 1u : 0u;
+        g_gw_debug_monitor.wifi_link_up        = s_rt.wifi_link_up ? 1u : 0u;
+        g_gw_debug_monitor.ws_clients          = exo_ws_server_client_count();
+        g_gw_debug_monitor.efr32_occupied      = snap.occupied;
+        g_gw_debug_monitor.efr32_quality       = snap.signal_quality;
+        g_gw_debug_monitor.efr32_lqi           = snap.lqi;
+        g_gw_debug_monitor.efr32_rssi_dbm      = snap.rssi_dbm;
+        g_gw_debug_monitor.dtc_mil_on          = (uint8_t)dstat.mil_on;
+        gw_debug_monitor_end();
+
         xSemaphoreGive(s_rt.lock);
     }
     if (became_stale) {
+        exo_gw_raise_dtc(GW_DTC_EFR32_LINK_STALE, 65u, false);
         ESP_LOGW(TAG, "EFR32 link stale (>65 s): broadcasting fail-closed UNKNOWN snapshot");
         exo_gw_publish_current_vitals();
     }
+    gw_prof_record_us(GW_PROF_SLOT_LOOP_TICK, (uint32_t)(esp_timer_get_time() - t0));
 }
 
 static bool s_wifi_inited = false;
@@ -106,10 +259,16 @@ static void on_got_ip_event(void *arg, esp_event_base_t base, int32_t event_id, 
 {
     (void)arg;
     (void)base;
-    (void)event_id;
     ip_event_got_ip_t *ev = (ip_event_got_ip_t *)event_data;
     ESP_LOGI(TAG, "Got IPv4: " IPSTR " (gw=" IPSTR ")",
              IP2STR(&ev->ip_info.ip), IP2STR(&ev->ip_info.gw));
+    if (event_id == IP_EVENT_ETH_GOT_IP) {
+        s_rt.eth_link_up = true;
+        exo_gw_clear_dtc_active(GW_DTC_ETH_W5500_LINK_DOWN);
+    } else if (event_id == IP_EVENT_STA_GOT_IP) {
+        s_rt.wifi_link_up = true;
+        exo_gw_clear_dtc_active(GW_DTC_WIFI_STA_DISCONNECT);
+    }
     if (!s_ws_started) {
         if (exo_ws_server_start(CONFIG_EXO_WS_SERVER_PORT) == ESP_OK) {
             s_ws_started = true;
@@ -123,6 +282,8 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t event_id, vo
     (void)base;
     if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *ev = (wifi_event_sta_disconnected_t *)event_data;
+        s_rt.wifi_link_up = false;
+        exo_gw_raise_dtc(GW_DTC_WIFI_STA_DISCONNECT, (uint16_t)ev->reason, false);
         ESP_LOGW(TAG, "Wi-Fi STA disconnected (reason=%u; for iPhone hotspot enable Maximize Compatibility for 2.4 GHz)",
                  (unsigned)ev->reason);
     } else if (event_id == WIFI_EVENT_STA_CONNECTED) {
@@ -372,9 +533,11 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
         const ezb_zdo_signal_device_annce_params_t *p = ezb_app_signal_get_params(app_signal);
         ESP_LOGI(TAG, "EFR32/Zigbee node joined or rejoined (short=0x%04hx)", p->short_addr);
         if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+            s_rt.last_efr32_short = p->short_addr;
             efr32_test_harness_on_device_join(&s_rt.test_harness, p->short_addr, exo_gw_now_ms());
             xSemaphoreGive(s_rt.lock);
         }
+        exo_gw_clear_dtc_active(GW_DTC_EFR32_LINK_STALE);
         interview_joined_efr32(p->short_addr, &p->device_addr);
     } break;
     case EZB_ZDO_SIGNAL_LEAVE_INDICATION: {
@@ -416,6 +579,7 @@ static void handle_zcl_report_attr(ezb_zcl_cmd_report_attr_message_t *message)
     if ((message == NULL) || (message->in.header == NULL)) {
         return;
     }
+    int64_t t0 = esp_timer_get_time();
     const ezb_zcl_cmd_hdr_t *hdr = message->in.header;
     uint32_t now_ms = exo_gw_now_ms();
     bool updated = false;
@@ -435,6 +599,7 @@ static void handle_zcl_report_attr(ezb_zcl_cmd_report_attr_message_t *message)
                                              hdr->lqi,
                                              hdr->rssi,
                                              now_ms) != 0) {
+                    s_rt.last_efr32_short = hdr->src_addr.u.short_addr;
                     efr32_test_harness_on_rf_sample(&s_rt.test_harness, hdr->lqi, hdr->rssi);
                     updated = true;
                 }
@@ -443,8 +608,10 @@ static void handle_zcl_report_attr(ezb_zcl_cmd_report_attr_message_t *message)
         }
         xSemaphoreGive(s_rt.lock);
     }
+    gw_prof_record_us(GW_PROF_SLOT_ZCL_REPORT, (uint32_t)(esp_timer_get_time() - t0));
 
     if (updated) {
+        exo_gw_clear_dtc_active(GW_DTC_EFR32_LINK_STALE);
         exo_gw_publish_current_vitals();
     }
 }
@@ -567,6 +734,7 @@ static void esp_zigbee_stack_main_task(void *pvParameters)
 #if CONFIG_AUTO_UPDATE_RCP
     ESP_ERROR_CHECK(esp_zigbee_rcp_update());
 #endif
+    s_rt.rcp_ready = true;
 
     ESP_ERROR_CHECK(exo_init_netif_async());
     ESP_ERROR_CHECK(exo_uart_bench_start());
@@ -604,6 +772,7 @@ void app_main(void)
     memset(&s_rt, 0, sizeof(s_rt));
     s_rt.lock = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(s_rt.lock != NULL ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(exo_persist_nvs_boot(&s_rt.persist));
     zcl_efr32_init(&s_rt.zcl);
     efr32_uart_mux_init(&s_rt.uart_mux);
     ws_codec_init(&s_rt.ws_codec);

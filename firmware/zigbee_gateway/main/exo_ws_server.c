@@ -45,6 +45,17 @@ static void client_fds_reset(void)
     }
 }
 
+uint8_t exo_ws_server_client_count(void)
+{
+    uint8_t n = 0;
+    for (int i = 0; i < EXO_WS_MAX_CLIENTS; i++) {
+        if (s_client_fds[i] >= 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
 static void client_fd_register(int fd)
 {
     for (int i = 0; i < EXO_WS_MAX_CLIENTS; i++) {
@@ -258,6 +269,77 @@ static esp_err_t api_test_start_handler(httpd_req_t *req)
                                        : "{\"ok\":true,\"mode\":\"rf\"}");
 }
 
+static esp_err_t api_info_handler(httpd_req_t *req)
+{
+    char buf[768];
+    size_t len = exo_gw_format_info_json(buf, sizeof(buf));
+    if (len == 0) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, buf, (ssize_t)len);
+}
+
+static esp_err_t api_diag_handler(httpd_req_t *req)
+{
+    char buf[1536];
+    size_t len = exo_gw_format_diag_json(buf, sizeof(buf));
+    if (len == 0) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, buf, (ssize_t)len);
+}
+
+static esp_err_t api_diag_clear_handler(httpd_req_t *req)
+{
+    esp_err_t err = exo_gw_clear_all_dtcs();
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, (err == ESP_OK) ? "{\"ok\":true,\"cleared\":true}"
+                                                   : "{\"ok\":false,\"error\":\"persist_failed\"}");
+}
+
+static esp_err_t api_debug_handler(httpd_req_t *req)
+{
+    char buf[1024];
+    size_t len = exo_gw_format_debug_json(buf, sizeof(buf));
+    if (len == 0) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, buf, (ssize_t)len);
+}
+
+static esp_err_t api_time_sync_handler(httpd_req_t *req)
+{
+    uint32_t utc_s = 0;
+    const char *q = strstr(req->uri, "utc=");
+    if (q != NULL) {
+        utc_s = (uint32_t)strtoul(q + 4, NULL, 10);
+    } else if (req->content_len > 0 && req->content_len < 128) {
+        char body[128];
+        int r = httpd_req_recv(req, body, (size_t)req->content_len);
+        if (r > 0) {
+            body[r] = '\0';
+            const char *p = strstr(body, "utc");
+            if (p != NULL) {
+                while (*p != '\0' && (*p < '0' || *p > '9')) {
+                    p++;
+                }
+                utc_s = (uint32_t)strtoul(p, NULL, 10);
+            }
+        }
+    }
+    esp_err_t err = exo_gw_sync_utc(utc_s);
+    httpd_resp_set_type(req, "application/json");
+    if (err != ESP_OK) {
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"invalid_utc\"}");
+    }
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"utc_s\":%lu}", (unsigned long)utc_s);
+    return httpd_resp_sendstr(req, resp);
+}
+
 esp_err_t exo_ws_server_start(uint16_t port)
 {
     if (s_server != NULL) {
@@ -268,7 +350,8 @@ esp_err_t exo_ws_server_start(uint16_t port)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = port;
     cfg.close_fn = on_close_fd;
-    cfg.max_uri_handlers = 8;
+    cfg.max_uri_handlers = 12;
+    cfg.stack_size = 6144;
 
     esp_err_t err = httpd_start(&s_server, &cfg);
     if (err != ESP_OK) {
@@ -288,6 +371,31 @@ esp_err_t exo_ws_server_start(uint16_t port)
         .method = HTTP_GET,
         .handler = api_status_handler,
     };
+    static const httpd_uri_t uri_info = {
+        .uri = "/api/v1/info",
+        .method = HTTP_GET,
+        .handler = api_info_handler,
+    };
+    static const httpd_uri_t uri_diag = {
+        .uri = "/api/v1/diag",
+        .method = HTTP_GET,
+        .handler = api_diag_handler,
+    };
+    static const httpd_uri_t uri_diag_clear = {
+        .uri = "/api/v1/diag/clear",
+        .method = HTTP_POST,
+        .handler = api_diag_clear_handler,
+    };
+    static const httpd_uri_t uri_debug = {
+        .uri = "/api/v1/debug",
+        .method = HTTP_GET,
+        .handler = api_debug_handler,
+    };
+    static const httpd_uri_t uri_time = {
+        .uri = "/api/v1/time",
+        .method = HTTP_POST,
+        .handler = api_time_sync_handler,
+    };
     static const httpd_uri_t uri_report = {
         .uri = "/api/v1/test/report",
         .method = HTTP_GET,
@@ -306,6 +414,11 @@ esp_err_t exo_ws_server_start(uint16_t port)
 
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_ws));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_status));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_info));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_diag));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_diag_clear));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_debug));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_time));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_report));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_permit));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_test_start));

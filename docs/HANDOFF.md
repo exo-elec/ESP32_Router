@@ -6,11 +6,11 @@
 >   - `esp_ot_rcp.bin` (`208,944` B, 80% free — auto-packed into both S3 images)
 >   - `exo_zigbee_gateway.bin` (`1,211,712` B, 54% free of 2.5 MB slot; `rcp_fw.bin` at `0x2a1000`)
 >   - `exo_thread_br.bin` (`1,315,296` B, 58% free of 3.0 MB slot; `web_storage.bin` at `0x310000`, `rcp_fw.bin` at `0x342000`)
-> - **Verified on physical V1.2 board over USB2 (`COM12`, 2026-12-13):**
->   - Probed `ESP32-S3 rev v0.2` (`MAC 7c:4f:ad:82:f4:90`, **8 MB** Quad Flash + **2 MB** Quad PSRAM).
->   - Flashed `exo_zigbee_gateway.bin` + `rcp_fw.bin` over **USB2 only** (`COM12`); ESP32-S3 automatically updated `ESP32-H2` (`openthread-esp32/b774170f-b678a4f; esp32h2`) via `GPIO7/8/17/18`.
->   - Verified live boot logs: `bsp_check=0x00`, W5500 Sub-Ethernet initialized (`MAC 7c:4f:ad:82:f4:93`), Zigbee 3.0 Coordinator formed (`PAN=0x8302 ch=13`), WebSocket/REST listening on port `8765`, J4 HIL UART0 active, and USB2 CLI `status`/`net-status`/`permit-join`/`test-start rf`/`test-report`/`efr-ping`/`efr-version` all `ESP_OK`.
-> - **Pending next bench test:** Plug RJ45 Ethernet cable (or run `wifi "<iPhone SSID>" "<password>"` on USB2) to obtain an IPv4 address, verify `http://<ip>:8765/api/v1/status`, and join a live `EFR32_Zigbee` board.
+> - **Verified on physical V1.2 board over USB2 (`COM12`, 2026-12-13, `v0.2.0`):**
+>   - Probed `ESP32-S3 rev v0.2` (`MAC 7c:4f:ad:82:f4:90`, **8 MB** Quad Flash + **2 MB** Quad PSRAM; silicon serial `S3-7C4FAD82F490`).
+>   - Flashed `exo_zigbee_gateway.bin` (`v0.2.0`, `1,223,088` B, 53% free) + `rcp_fw.bin` over **USB2 only** via sibling [ESP32_HOST](https://github.com/exo-elec/ESP32_HOST); ESP32-S3 automatically updated `ESP32-H2` (`openthread-esp32/b774170f-b678a4f; esp32h2`) via `GPIO7/8/17/18`.
+>   - Verified live boot logs & `ESP32_HOST` 9-gate health check: `bsp_check=0x00`, W5500 Sub-Ethernet initialized (`MAC 7c:4f:ad:82:f4:93`), Zigbee 3.0 Coordinator formed (`ch=13`), WebSocket/REST listening on port `8765`, `free_heap=201,956 B`, `LOOP_TICK=80 us`, `MIL=off`, `0` DTCs, Auto-`FTIME` UTC sync persisted, clean `reboot` incremented `boot_count` `1 -> 2` with `0` dirty-power faults, and JSONL session recorder passed.
+> - **Pending next bench test:** Plug RJ45 Ethernet cable (or run `python3 -m esp32_host wifi "<iPhone SSID>" "<password>"`) to obtain an IPv4 address, verify `http://<ip>:8765/api/v1/info`, and join a live `EFR32_Zigbee` board.
 
 ---
 

@@ -24,3 +24,21 @@
     - `EXO_ZB_GW: Coordinator rebooted (PAN=0x8302 ch=13)` + `Permit join status: 180 s`
     - USB2 `exo-gw>` loop tests: `status`, `net-status`, `permit-join 60` (`ESP_OK`), `test-start rf` (`OK`), `test-report` (valid JSON), `efr-ping` (`ESP_OK`), `efr-version` (`ESP_OK`).
 - **Remaining physical bench items:** Connect Ethernet cable (or run `wifi <ssid> <pass>` to iPhone 2.4 GHz hotspot) to verify IPv4 DHCP + `http://<ip>:8765/api/v1/status`, then pair live `EFR32_Zigbee` node and capture RF RSSI/LQI + `EFR32_Flutter` WebSocket vitals.
+
+## 2026-12-13 — C2000-Grade Persistent Version Control, DTCs, Debug Monitor & Standalone `ESP32_HOST` (`v0.2.0`)
+
+- **Portable `00_common/` observability & persistence core (strict C89, zero-heap, SDK-free):**
+  - `00_common/fw_version.h`: bumped to `0.2.0` with C2000-aligned 16-bit packed version (`[15:12]=major, [11:6]=minor, [5:0]=patch`, `128`), hex-BCD `ESP32_ROUTER_BUILD_STAMP_U32 = 0x20261213UL`, board ID `0x5348`, and schema versions.
+  - `00_common/dtc.{h,c}`: 14-slot SAE J1939-inspired persistent fault memory (`0x1101..0x1601`, fixed slots, occurrence saturation at `126`, critical MIL latching across reboot).
+  - `00_common/debug_monitor.{h,c}`: single-symbol sequence-locked `g_gw_debug_monitor` (`seq` odd/even coherency) + 8-slot microsecond profiler (`g_gw_prof_last_us`/`max_us`).
+  - `00_common/persist_store.{h,c}`: CRC-32/IEEE + `0x5A5A`/`0xA5A5` commit-sentinel A/B ping-pong records (`Identity`, `Lifecycle`, `Diagnostics`, `Config`), dirty power-loss detection, abnormal reset critical DTC, Auto-`FTIME` UTC sync, and unified JSON formatters.
+- **Target NVS backend, CLI & REST (`firmware/zigbee_gateway/`):**
+  - Added `exo_persist_nvs.{h,c}` (`exo_persist` A/B NVS slots, silicon MAC serial auto-provisioning `S3-7C4FAD82F490`, clean reboot marker), 10 new USB2 CLI commands (`version`/`info`, `diag`/`dtc`, `dtc-clear`, `dbg`, `prof`, `ftime`, `persist-save`, `reboot`), and 5 new REST endpoints (`/api/v1/info`, `/api/v1/diag`, `/api/v1/diag/clear`, `/api/v1/debug`, `/api/v1/time`).
+  - Removed `.github/` CI workflow per owner policy (local verification only via `python3 tools/run_checks.py`).
+- **Verification & Live `COM12` Hardware Proof via standalone `exo-elec/ESP32_HOST` (`dev/S3H2`):**
+  - `python3 tools/run_checks.py`: **ALL PASSED (`20/20` mutants killed, `0` survivors)**.
+  - `idf.py build` (`v0.2.0`): `exo_zigbee_gateway.bin` = `0x12a9b0` B (`1,223,088` B, **53% free**).
+  - Flashed `COM12` via `python3 -m esp32_host flash zigbee --erase` (auto-detected `303a:1001`, excluded C2000 `COM7`).
+  - Live `esp32_host health --sync-time`: `8/9 PASS` (`WARN` only on unattached RJ45/Wi-Fi), `free_heap=201,956 B`, `LOOP_TICK=80 us` (`max 91 us`), `NVS_COMMIT=1839 us`, `MIL=off`, `0` DTCs.
+  - Live clean-reboot persistence test (`esp32_host reboot` → `info` + `diag`): verified `boot_count` incremented `1 → 2`, `total_uptime_s=61`, `last_utc_s=1797157740` persisted in A/B NVS, `reset_reason=SW`, `mil_on=false`, `0` false dirty-power DTCs.
+  - Live JSONL session recording verified (`record --tag live_v020 --count 2` → 3 valid rows).

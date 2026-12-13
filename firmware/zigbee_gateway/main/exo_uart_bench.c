@@ -219,17 +219,122 @@ static int cmd_net_status(int argc, char **argv)
     return 0;
 }
 
+static int cmd_version_info(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    char buf[768];
+    if (exo_gw_format_info_json(buf, sizeof(buf)) > 0) {
+        printf("%s\n", buf);
+        return 0;
+    }
+    return 1;
+}
+
+static int cmd_diag(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    char buf[1536];
+    if (exo_gw_format_diag_json(buf, sizeof(buf)) > 0) {
+        printf("%s\n", buf);
+        return 0;
+    }
+    return 1;
+}
+
+static int cmd_dtc_clear(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    esp_err_t err = exo_gw_clear_all_dtcs();
+    printf("dtc-clear -> %s\n", esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
+static int cmd_dbg(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    char buf[1024];
+    if (exo_gw_format_debug_json(buf, sizeof(buf)) > 0) {
+        printf("%s\n", buf);
+        return 0;
+    }
+    return 1;
+}
+
+static int cmd_prof(int argc, char **argv)
+{
+    if ((argc >= 2) && (strcmp(argv[1], "reset") == 0)) {
+        gw_prof_reset();
+        printf("prof reset -> ESP_OK\n");
+        return 0;
+    }
+    printf("PROF,L");
+    for (uint16_t i = 0; i < GW_PROF_SLOTS; i++) {
+        printf(",%s=%lu", gw_prof_slot_name(i), (unsigned long)g_gw_prof_last_us[i]);
+    }
+    printf("\nPROF,M");
+    for (uint16_t i = 0; i < GW_PROF_SLOTS; i++) {
+        printf(",%s=%lu", gw_prof_slot_name(i), (unsigned long)g_gw_prof_max_us[i]);
+    }
+    printf("\n");
+    return 0;
+}
+
+static int cmd_ftime(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: ftime <unix_utc_seconds>\n");
+        return 1;
+    }
+    uint32_t utc_s = (uint32_t)strtoul(argv[1], NULL, 10);
+    esp_err_t err = exo_gw_sync_utc(utc_s);
+    printf("ftime %lu -> %s\n", (unsigned long)utc_s, esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
+static int cmd_persist_save(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    esp_err_t err = exo_gw_save_persist();
+    printf("persist-save -> %s\n", esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
+static int cmd_reboot(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    printf("reboot -> clean shutdown\n");
+    fflush(stdout);
+    exo_gw_clean_reboot();
+    return 0;
+}
+
 static void register_console_commands(void)
 {
     const esp_console_cmd_t cmds[] = {
-        { .command = "status",      .help = "Show gateway & EFR32 status",           .func = &cmd_status },
-        { .command = "net-status",  .help = "Show Ethernet/Wi-Fi IPv4 addresses",    .func = &cmd_net_status },
-        { .command = "wifi",        .help = "Connect Wi-Fi STA: wifi <ssid> [pass]", .func = &cmd_wifi },
-        { .command = "permit-join", .help = "Open Zigbee join window [seconds]",     .func = &cmd_permit_join },
-        { .command = "test-start",  .help = "Start EFR32 bench test [rf|hil]",       .func = &cmd_test_start },
-        { .command = "test-report", .help = "Print 7-gate EFR32 test JSON verdict",  .func = &cmd_test_report },
-        { .command = "efr-ping",    .help = "Send host_frame PING over J4 UART0",    .func = &cmd_efr_ping },
-        { .command = "efr-version", .help = "Send host_frame GET_VERSION on UART0",  .func = &cmd_efr_version },
+        { .command = "status",       .help = "Show gateway & EFR32 status",           .func = &cmd_status },
+        { .command = "version",      .help = "Print version, build, HW & lifecycle JSON", .func = &cmd_version_info },
+        { .command = "info",         .help = "Alias for version",                     .func = &cmd_version_info },
+        { .command = "diag",         .help = "Print persistent DTC fault table JSON", .func = &cmd_diag },
+        { .command = "dtc",          .help = "Alias for diag",                        .func = &cmd_diag },
+        { .command = "dtc-clear",    .help = "Clear all latched DTCs and persist",    .func = &cmd_dtc_clear },
+        { .command = "dbg",          .help = "Print coherent debug monitor JSON",     .func = &cmd_dbg },
+        { .command = "prof",         .help = "Print stage profiler (prof reset)",     .func = &cmd_prof },
+        { .command = "ftime",        .help = "Sync UTC clock: ftime <unix_utc_s>",    .func = &cmd_ftime },
+        { .command = "persist-save", .help = "Checkpoint all A/B NVS records",        .func = &cmd_persist_save },
+        { .command = "reboot",       .help = "Mark clean shutdown & reboot ESP32-S3", .func = &cmd_reboot },
+        { .command = "net-status",   .help = "Show Ethernet/Wi-Fi IPv4 addresses",    .func = &cmd_net_status },
+        { .command = "wifi",         .help = "Connect Wi-Fi STA: wifi <ssid> [pass]", .func = &cmd_wifi },
+        { .command = "permit-join",  .help = "Open Zigbee join window [seconds]",     .func = &cmd_permit_join },
+        { .command = "test-start",   .help = "Start EFR32 bench test [rf|hil]",       .func = &cmd_test_start },
+        { .command = "test-report",  .help = "Print 7-gate EFR32 test JSON verdict",  .func = &cmd_test_report },
+        { .command = "efr-ping",     .help = "Send host_frame PING over J4 UART0",    .func = &cmd_efr_ping },
+        { .command = "efr-version",  .help = "Send host_frame GET_VERSION on UART0",  .func = &cmd_efr_version },
     };
     for (size_t i = 0; i < (sizeof(cmds) / sizeof(cmds[0])); i++) {
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmds[i]));
@@ -264,6 +369,7 @@ esp_err_t exo_uart_bench_start(void)
     esp_console_repl_t *repl = NULL;
     esp_console_repl_config_t repl_cfg = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     repl_cfg.prompt = "exo-gw> ";
+    repl_cfg.task_stack_size = 6144;
     esp_console_dev_usb_serial_jtag_config_t usb_cfg = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
     if (esp_console_new_repl_usb_serial_jtag(&usb_cfg, &repl_cfg, &repl) == ESP_OK) {
         register_console_commands();

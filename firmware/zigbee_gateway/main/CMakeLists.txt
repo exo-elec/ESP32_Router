@@ -4,6 +4,10 @@ idf_component_register(
         "zigbee_rcp.c"
         "exo_ws_server.c"
         "exo_uart_bench.c"
+        "exo_persist_nvs.c"
+        "../../../00_common/dtc.c"
+        "../../../00_common/debug_monitor.c"
+        "../../../00_common/persist_store.c"
         "../../../00_common/sync_proto.c"
         "../../../00_common/host_frame.c"
         "../../../10_phy/bsp_s3h2_v12.c"
@@ -17,6 +21,7 @@ idf_component_register(
     PRIV_REQUIRES
         vfs
         nvs_flash
+        spi_flash
         openthread
         spiffs
         esp_wifi

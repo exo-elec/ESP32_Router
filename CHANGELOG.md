@@ -2,6 +2,19 @@
 
 All notable EXO-ELEC changes on branch `dev/S3H2` (forked from `espressif/esp-thread-br` `main` @ `14fee1d`) are documented here.
 
+## [0.2.0] - 2026-12-13
+
+### Added
+- **C2000-caliber Persistent Version Control, Fault Memory & Observability Core (`00_common/`):**
+  - `00_common/fw_version.h`: C2000-aligned packed 16-bit semantic version (`[15:12]=major, [11:6]=minor, [5:0]=patch`), hex-BCD `ESP32_ROUTER_BUILD_STAMP_U32`, board ID `0x5348`, and persistent schema version constants.
+  - `00_common/dtc.{h,c}`: 14-slot SAE J1939-inspired persistent Diagnostic Trouble Code (DTC) engine (`0x1101..0x1601`, fixed per-code slots, active vs latched history, critical MIL persistence, occurrence saturation at `126`, freeze-frame `detail`).
+  - `00_common/debug_monitor.{h,c}`: Single-symbol sequence-locked `g_gw_debug_monitor` (`seq` odd/even lock-free coherency) + 8-slot microsecond stage profiler (`ZCL_REPORT`, `IAS_NOTIF`, `WS_FORMAT`, `WS_BROADCAST`, `UART_MUX`, `NVS_COMMIT`, `TEST_REPORT`, `LOOP_TICK`).
+  - `00_common/persist_store.{h,c}`: CRC-32/IEEE + `0x5A5A`/`0xA5A5` commit-sentinel A/B ping-pong persistent records (`Identity`, `Lifecycle`, `Diagnostics`, `Config`) with automatic dirty power-loss detection, abnormal reset critical DTC, firmware upgrade tracking, Auto-`FTIME` UTC clock sync, and unified CLI/REST JSON formatters.
+- **ESP32-S3 NVS A/B Backend, CLI & REST Observability (`firmware/zigbee_gateway/`):**
+  - `exo_persist_nvs.{h,c}`: Power-loss-safe A/B NVS namespace `exo_persist`, hardware Flash/PSRAM/chip-rev/MAC serial auto-probe, `esp_reset_reason()` mapping, clean-shutdown `reboot` flow.
+  - New USB2 `exo-gw>` commands (`version`/`info`, `diag`/`dtc`, `dtc-clear`, `dbg`, `prof`, `ftime`, `persist-save`, `reboot`) and HTTP REST endpoints (`GET /api/v1/info`, `GET /api/v1/diag`, `POST /api/v1/diag/clear`, `GET /api/v1/debug`, `POST /api/v1/time`).
+  - Companion standalone debug host repository created at `exo-elec/ESP32_HOST` (`dev/S3H2`).
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

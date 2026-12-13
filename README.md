@@ -8,19 +8,19 @@
   <a href="#hardware">Hardware V1.2</a> ·
   <a href="#osi-architecture">OSI Architecture</a> ·
   <a href="#flashing-both-chips">Build &amp; Dual-Chip Flash</a> ·
-  <a href="#verify">Host &amp; CI Checks</a> ·
+  <a href="#verify">Local Checks</a> ·
   <a href="#docs">Design Docs</a>
 </h3>
 
 [![Branch](https://img.shields.io/badge/Branch-dev%2FS3H2-blue)](https://github.com/exo-elec/ESP32_Router/tree/dev/S3H2)
-[![Hardware](https://img.shields.io/badge/Hardware-V1.2%20(4MB%20%2B%20W5500)-green)](docs/hardware/BSP-V1.2.md)
-[![Bench](https://img.shields.io/badge/Board%20Bring--Up-pending%20hardware-orange)](docs/HANDOFF.md)
+[![Hardware](https://img.shields.io/badge/Hardware-V1.2%20(S3%2BH2%2BW5500)-green)](docs/hardware/BSP-V1.2.md)
+[![Bench](https://img.shields.io/badge/Board%20Bring--Up-USB2%20dual--chip%20verified-brightgreen)](docs/HANDOFF.md)
 
 </div>
 
 ------
 
-> **Evidence boundary:** No physical ESP32-S3/H2 board has run this firmware yet. All current green checks are host strict-C89 compilation, OSI 7-layer enforcement, schematic pinmux verification, 4 MB/8 MB partition audits, `EFR32_Zigbee` golden wire round-trips, `EFR32_Flutter` WebSocket JSON schema checks, and mutation tests (`python3 tools/run_checks.py`). Branch `main` remains untouched at upstream `espressif/esp-thread-br` (`14fee1d`).
+> **Status (`v0.2.0`):** Verified locally with `python3 tools/run_checks.py` (`20/20` mutants killed), ESP-IDF `v5.5.5` cross-compilation (`esp_ot_rcp`, `zigbee_gateway`, `thread_br`), and physical V1.2 board USB2 (`COM12`) dual-chip bring-up (`ESP32-S3` + auto-flashed `ESP32-H2` + `W5500` Sub-Ethernet + live Zigbee 3.0 Coordinator). Branch `main` remains untouched at upstream `espressif/esp-thread-br` (`14fee1d`). Companion host debug tool: [ESP32_HOST](https://github.com/exo-elec/ESP32_HOST) (`dev/S3H2`).
 
 <a id="hardware"></a>
 
@@ -36,7 +36,7 @@
 
 Includes flow strictly upward (`tools/check_layers.py`), strict C89 zero-heap (`tools/check_c89.py`), zero vendor SDK leakage inside the portable stack:
 
-- `00_common/` — `board_pins.h` (V1.2 schematic pins), `fw_version.h` (`0.1.0`), byte-identical `EFR32_Zigbee` codecs `sync_proto.{h,c}` (`0xCA 0x5E`) & `host_frame.{h,c}` (`0xA5 0x5A`)
+- `00_common/` — `board_pins.h` (V1.2 schematic pins), `fw_version.h` (`0.2.0` packed version + hex-BCD build stamp), `dtc.{h,c}` (14-slot SAE J1939-style persistent fault memory), `debug_monitor.{h,c}` (sequence-locked runtime monitor + 8-slot profiler), `persist_store.{h,c}` (CRC-32 + `0x5A5A`/`0xA5A5` A/B Identity/Lifecycle/Diagnostics/Config engine), and byte-identical `EFR32_Zigbee` codecs `sync_proto.{h,c}` (`0xCA 0x5E`) & `host_frame.{h,c}` (`0xA5 0x5A`)
 - `10_phy/` — `bsp_s3h2_v12.{h,c}` (V1.2 BSP descriptor, 4 MB flash/PSRAM, W5500 SPI2, strapping & GPIO collision checks)
 - `20_datalink/` — `efr32_uart_mux.{h,c}` (optional J4 `UART0` `GPIO43/44` dual `sync_proto` + `host_frame` demux & `PING`/`GET_VERSION` probes)
 - `30_network/` — `zcl_efr32.{h,c}` (Zigbee 3.0 ZCL `EP1..EP6` + IAS Zone `0x0500` CIE aggregator + `< 25%` quality & `65 s` fail-closed guards)
@@ -80,10 +80,16 @@ Pass `--net wifi` when the Sub-Ethernet board is detached, or `--flash-size 8mb`
 
 <a id="verify"></a>
 
-## Host & CI Verification
+## Local Verification & Companion Host
 
 ```bash
 python3 tools/run_checks.py
+```
+
+For USB2 / LAN diagnostics, 9-gate pre-flight health checks, DTC inspection, Auto-`FTIME` UTC sync, and JSONL session recording, use sibling repo [ESP32_HOST](https://github.com/exo-elec/ESP32_HOST):
+```bash
+python3 -m esp32_host scan
+python3 -m esp32_host --port COM12 health --sync-time
 ```
 
 <a id="docs"></a>

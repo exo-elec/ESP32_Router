@@ -1,7 +1,7 @@
 # ESP32_Router Design Document (`dev/S3H2`, Hardware V1.2)
 
-> **Confirmed Hardware Target:** Espressif **ESP Thread Border Router / Zigbee Gateway V1.2** (`ESP32-S3-WROOM-1-M0N4R2` **4 MB Flash + 2 MB Quad PSRAM** + `ESP32-H2-MINI-1-D4N2`) with **Sub-Ethernet Daughter Board V1.0** (`Wiznet W5500` RJ45 LAN on `J4`/`J2`).
-> **Evidence boundary:** No physical ESP32-S3/H2 board has run this firmware yet. All current verification passes are strict C89 host tests, OSI 7-layer checks, schematic/pinmux consistency checks, ESP-IDF 4 MB/8 MB partition audits, cross-repo golden wire vectors, and mutation tests. Real ESP-IDF `idf.py build` + hardware bench bring-up are tracked in [`docs/HANDOFF.md`](docs/HANDOFF.md).
+> **Confirmed Hardware Target:** Espressif **ESP Thread Border Router / Zigbee Gateway V1.2** (`ESP32-S3-WROOM-1` with **8 MB** probed Quad Flash / 4 MB default image + 2 MB Quad PSRAM + `ESP32-H2-MINI-1-D4N2`) with **Sub-Ethernet Daughter Board V1.0** (`Wiznet W5500` RJ45 LAN on `J4`/`J2`).
+> **Status (`v0.2.0`):** Local checks (`20/20` mutants killed), ESP-IDF `v5.5.5` cross-compilation (`esp_ot_rcp`, `zigbee_gateway`, `thread_br`), and USB2 (`COM12`) dual-chip bring-up verified on physical hardware (see [`TASK_LOG.md`](TASK_LOG.md) and [`docs/HANDOFF.md`](docs/HANDOFF.md)). Companion debug host: `exo-elec/ESP32_HOST` (`dev/S3H2`).
 
 ---
 
@@ -24,7 +24,7 @@
    - Verified directly from both `espressif/esp-thread-br` (`14fee1d`) and `espressif/esp-zigbee-sdk` (`1c634c9`): **both** Espressif's Thread Border Router and Zigbee 3.0 Gateway use the **exact same ESP-IDF `$IDF_PATH/examples/openthread/ot_rcp`** firmware on `ESP32-H2` (built with `CONFIG_OPENTHREAD_NCP_VENDOR_HOOK=y`), over the **exact same UART1 Spinel link (`460800 8N1`, S3 `GPIO17/18` ↔ H2 `GPIO24/23`)** and **exact same auto-RCP update pins (`S3 GPIO7 -> H2 EN`, `S3 GPIO8 -> H2 GPIO9`)**.
    - With `CONFIG_AUTO_UPDATE_RCP=y`, ESP32-S3 automatically flashes ESP32-H2 on boot over a single USB2 cable (and USB1 remains available for direct manual H2 flashing).
 2. **Exact OSI 7-Layer Architecture at Repo Root (Matching `C2000_RADAR` & `EFR32_Zigbee`):**
-   - `00_common/` — Canonical V1.2 pins (`board_pins.h`), version (`fw_version.h`), byte-identical `sync_proto.{h,c}` & `host_frame.{h,c}`
+   - `00_common/` — Canonical V1.2 pins (`board_pins.h`), C2000-aligned packed version & build stamp (`fw_version.h`), 14-slot persistent DTC fault memory (`dtc.{h,c}`), sequence-locked debug monitor + 8-slot profiler (`debug_monitor.{h,c}`), CRC-32 + `0x5A5A`/`0xA5A5` A/B persistent engine (`persist_store.{h,c}`), and byte-identical `sync_proto.{h,c}` & `host_frame.{h,c}`
    - `10_phy/` — Board Support Package (`bsp_s3h2_v12.{h,c}`: V1.2 4 MB flash/PSRAM, W5500 SPI2, RCP UART1, J4 bench UART0, strapping & collision validator)
    - `20_datalink/` — Wired EFR32 dual-protocol stream mux (`efr32_uart_mux.{h,c}`: concurrent `0xCA 0x5E` + `0xA5 0x5A` RX demux & control probes)
    - `30_network/` — Zigbee 3.0 ZCL EP1–EP6 + IAS Zone `0x0500` CIE state model (`zcl_efr32.{h,c}`: LQI/RSSI + fail-closed `< 25%` quality & `65 s` staleness guard)
@@ -39,7 +39,7 @@
 
 ```text
 ESP32_Router/                         # Fork of espressif/esp-thread-br (main untouched @ 14fee1d)
-├── 00_common/                        # OSI L0: board_pins.h, fw_version.h, sync_proto, host_frame
+├── 00_common/                        # OSI L0: pins, fw_version, dtc, debug_monitor, persist_store, sync_proto, host_frame
 ├── 10_phy/                           # OSI L1: bsp_s3h2_v12.{h,c} (V1.2 BSP & GPIO validator)
 ├── 20_datalink/                      # OSI L2: efr32_uart_mux.{h,c} (dual 0xCA5E + 0xA55A mux)
 ├── 30_network/                       # OSI L3: zcl_efr32.{h,c} (ZCL EP1-EP6 + IAS Zone + 65 s guard)
@@ -66,7 +66,7 @@ ESP32_Router/                         # Fork of espressif/esp-thread-br (main un
 │   ├── test_gateway_core.c           # Strict-C89 unit, golden, & Flutter contract tests
 │   └── test_mutations.py             # Source-level mutation suite (0 survivors required)
 ├── tools/
-│   ├── run_checks.py                 # Single mandatory pre-commit & CI gate
+│   ├── run_checks.py                 # Single mandatory local pre-commit gate (no GitHub CI)
 │   ├── check_pinmux.py               # Verifies PINS.md <-> board_pins.h <-> sdkconfig.defaults*
 │   ├── check_layers.py               # Enforces strict upward-only OSI include rules
 │   ├── check_c89.py                  # Strict C89 sweep on all 00_common..70_application files

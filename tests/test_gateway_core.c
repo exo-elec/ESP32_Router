@@ -15,8 +15,11 @@
 #include <string.h>
 
 #include "00_common/board_pins.h"
+#include "00_common/debug_monitor.h"
+#include "00_common/dtc.h"
 #include "00_common/fw_version.h"
 #include "00_common/host_frame.h"
+#include "00_common/persist_store.h"
 #include "00_common/sync_proto.h"
 #include "10_phy/bsp_s3h2_v12.h"
 #include "20_datalink/efr32_uart_mux.h"
@@ -718,6 +721,154 @@ static int dump_samples(int mode)
     return 0;
 }
 
+static int test_dtc_debug_and_persist(void)
+{
+    uint16_t d[GW_DTC_WORDS];
+    gw_dtc_status_t dstat;
+    gw_dtc_slot_t slot;
+    gw_debug_monitor_t snap;
+    gw_persist_state_t st;
+    uint32_t prof_l[GW_PROF_SLOTS];
+    uint32_t prof_m[GW_PROF_SLOTS];
+    uint8_t recovered = 0u;
+    uint8_t pick = 0u;
+    char json_buf[1536];
+    uint16_t k = 0u;
+
+    /* 1. DTC fixed slots, repeat idempotency, saturation, MIL latch across reboot */
+    gw_dtc_clear_all(d);
+    CHECK(gw_dtc_code_bit(GW_DTC_NONE) == 0u);
+    CHECK(gw_dtc_code_bit(GW_DTC_WDT_OR_PANIC_RESET) != 0u);
+    CHECK(strcmp(gw_dtc_code_name(GW_DTC_WDT_OR_PANIC_RESET), "WDT_OR_PANIC_RESET") == 0);
+
+    CHECK(gw_dtc_raise(d, GW_DTC_WIFI_STA_DISCONNECT, 201u, 3u, 0u) == 1u);
+    CHECK(gw_dtc_raise(d, GW_DTC_WIFI_STA_DISCONNECT, 202u, 3u, 0u) == 0u); /* already active */
+    gw_dtc_get_status(d, &dstat);
+    CHECK(dstat.mil_on == 1u);
+    CHECK(dstat.active_count == 1u);
+    CHECK(dstat.stored_count == 1u);
+    CHECK(dstat.critical_count == 0u);
+
+    /* Deactivate on reboot: non-critical fault turns MIL off, history stays latched */
+    CHECK(gw_dtc_deactivate_all(d) == 1u);
+    gw_dtc_get_status(d, &dstat);
+    CHECK(dstat.mil_on == 0u);
+    CHECK(dstat.active_count == 0u);
+    CHECK(dstat.stored_count == 1u);
+
+    /* Critical fault keeps MIL ON even after reboot deactivation until explicit clear */
+    CHECK(gw_dtc_raise(d, GW_DTC_WDT_OR_PANIC_RESET, 6u, 4u, 1u) == 1u);
+    CHECK(gw_dtc_deactivate_all(d) == 1u);
+    gw_dtc_get_status(d, &dstat);
+    CHECK(dstat.mil_on == 1u);
+    CHECK(dstat.active_count == 0u);
+    CHECK(dstat.critical_count == 1u);
+
+    /* Occurrence counter saturates cleanly at GW_DTC_COUNT_MAX (126) */
+    for (k = 0u; k < 140u; k++) {
+        (void)gw_dtc_raise(d, GW_DTC_EFR32_LINK_STALE, 65u, 5u, 0u);
+        (void)gw_dtc_clear_active(d, GW_DTC_EFR32_LINK_STALE);
+    }
+    CHECK(gw_dtc_get_slot(d, 3u, &slot) == 1u);
+    CHECK(slot.code == GW_DTC_EFR32_LINK_STALE);
+    CHECK(slot.count == GW_DTC_COUNT_MAX);
+    CHECK(slot.detail == 65u);
+
+    gw_dtc_clear_all(d);
+    gw_dtc_get_status(d, &dstat);
+    CHECK(dstat.mil_on == 0u);
+    CHECK(dstat.stored_count == 0u);
+
+    /* 2. Sequence-locked debug monitor & profiler */
+    g_gw_debug_monitor.seq = 0UL;
+    gw_debug_monitor_count_loop();
+    gw_debug_monitor_begin();
+    CHECK(gw_debug_monitor_read_coherent(&snap, 2u) == 0u); /* odd seq MUST fail coherent read */
+    g_gw_debug_monitor.zb_formed = 1u;
+    g_gw_debug_monitor.zb_pan_id = 0x8302u;
+    g_gw_debug_monitor.zb_channel = 13u;
+    g_gw_debug_monitor.free_heap_bytes = 123456UL;
+    gw_debug_monitor_end();
+    CHECK(gw_debug_monitor_read_coherent(&snap, 4u) == 1u);
+    CHECK(snap.zb_formed == 1u);
+    CHECK(snap.zb_pan_id == 0x8302u);
+    CHECK(snap.free_heap_bytes == 123456UL);
+
+    gw_prof_reset();
+    gw_prof_record_us(GW_PROF_SLOT_ZCL_REPORT, 250UL);
+    gw_prof_record_us(GW_PROF_SLOT_ZCL_REPORT, 110UL);
+    CHECK(g_gw_prof_last_us[GW_PROF_SLOT_ZCL_REPORT] == 110UL);
+    CHECK(g_gw_prof_max_us[GW_PROF_SLOT_ZCL_REPORT] == 250UL);
+
+    /* 3. Versioned CRC-32 persistent store, A/B selection, dirty power loss & clean reboot */
+    gw_persist_state_init(&st);
+    CHECK(gw_persist_verify_identity(&st.id) == 1u);
+    CHECK(gw_persist_verify_life(&st.life) == 1u);
+    CHECK(gw_persist_verify_diag(&st.diag) == 1u);
+    CHECK(gw_persist_verify_cfg(&st.cfg) == 1u);
+
+    /* Tampering payload or commit sentinel MUST fail verification */
+    st.id.flash_mb = 99u;
+    CHECK(gw_persist_verify_identity(&st.id) == 0u);
+    gw_persist_identity_defaults(&st.id);
+    st.life.boot_count = 999UL;
+    CHECK(gw_persist_verify_life(&st.life) == 0u);
+    gw_persist_life_defaults(&st.life);
+    st.life.commit_magic = 0x1234u;
+    CHECK(gw_persist_verify_life(&st.life) == 0u);
+    gw_persist_life_defaults(&st.life);
+
+    /* A/B ping-pong selects highest valid seq and flags recovery when one slot is corrupt */
+    pick = gw_persist_select_ab(1u, 1u, 5UL, 1u, 1u, 8UL, &recovered);
+    CHECK((pick == GW_PERSIST_SLOT_B) && (recovered == 0u));
+    pick = gw_persist_select_ab(1u, 0u, 9UL, 1u, 1u, 8UL, &recovered);
+    CHECK((pick == GW_PERSIST_SLOT_B) && (recovered == 1u));
+
+    /* Boot 1 (power-on): clean boot_count=1, no dirty power loss */
+    (void)gw_persist_on_boot(&st, GW_RESET_REASON_POWERON, 0u);
+    CHECK(st.life.boot_count == 1UL);
+    gw_dtc_get_status(st.diag.dtc_words, &dstat);
+    CHECK(dstat.stored_count == 0u);
+
+    /* Boot 2 without clean shutdown + POWERON -> MUST raise GW_DTC_DIRTY_POWER_LOSS */
+    CHECK(gw_persist_on_boot(&st, GW_RESET_REASON_POWERON, 0u) == 1u);
+    CHECK(st.life.boot_count == 2UL);
+    gw_dtc_get_status(st.diag.dtc_words, &dstat);
+    CHECK((dstat.active_mask & gw_dtc_code_bit(GW_DTC_DIRTY_POWER_LOSS)) != 0u);
+
+    /* Clean shutdown + Boot 3 -> clears dirty flag, does NOT raise dirty power loss again */
+    gw_dtc_clear_all(st.diag.dtc_words);
+    gw_persist_mark_clean_shutdown(&st, 120UL);
+    CHECK(gw_persist_on_boot(&st, GW_RESET_REASON_SW, 0u) == 0u);
+    CHECK(st.life.boot_count == 3UL);
+    CHECK(st.life.total_uptime_s == 120UL);
+
+    /* Abnormal WDT reset -> MUST raise critical GW_DTC_WDT_OR_PANIC_RESET */
+    CHECK(gw_persist_on_boot(&st, GW_RESET_REASON_TASK_WDT, 0u) == 1u);
+    gw_dtc_get_status(st.diag.dtc_words, &dstat);
+    CHECK((dstat.active_mask & gw_dtc_code_bit(GW_DTC_WDT_OR_PANIC_RESET)) != 0u);
+    CHECK(dstat.critical_count == 1u);
+
+    /* Auto-FTIME UTC sync rejects pre-2020 and accepts valid epoch */
+    CHECK(gw_persist_sync_utc(&st, 1000UL) == 0u);
+    CHECK(gw_persist_sync_utc(&st, 1797150000UL) == 1u);
+    CHECK(st.life.utc_synced == 1u);
+
+    /* JSON formatters succeed cleanly */
+    CHECK(gw_persist_format_info_json(&st, 15UL, json_buf, sizeof(json_buf)) > 0u);
+    CHECK(strstr(json_buf, "\"fw\":\"" ESP32_ROUTER_FW_VER_STR "\"") != NULL);
+    CHECK(gw_persist_format_diag_json(&st, json_buf, sizeof(json_buf)) > 0u);
+    CHECK(strstr(json_buf, "WDT_OR_PANIC_RESET") != NULL);
+    for (k = 0u; k < GW_PROF_SLOTS; k++) {
+        prof_l[k] = g_gw_prof_last_us[k];
+        prof_m[k] = g_gw_prof_max_us[k];
+    }
+    CHECK(gw_persist_format_debug_json(&snap, prof_l, prof_m, json_buf, sizeof(json_buf)) > 0u);
+    CHECK(strstr(json_buf, "\"ZCL_REPORT\"") != NULL);
+
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if ((argc == 3) && (strcmp(argv[1], "--verify-sync-golden") == 0)) {
@@ -737,7 +888,8 @@ int main(int argc, char **argv)
     CHECK(test_uart_mux() == 0);
     CHECK(test_zcl_and_fail_closed() == 0);
     CHECK(test_ws_json_and_hil_harness() == 0);
+    CHECK(test_dtc_debug_and_persist() == 0);
 
-    printf("PASS: test_gateway_core (BSP V1.2, UART mux, ZCL EP1-6 fail-closed, WS JSON, 7-gate HIL)\n");
+    printf("PASS: test_gateway_core (BSP V1.2, UART mux, ZCL EP1-6 fail-closed, WS JSON, 7-gate HIL, DTC/Persist/Debug)\n");
     return 0;
 }

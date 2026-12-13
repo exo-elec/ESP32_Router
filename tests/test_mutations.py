@@ -7,6 +7,9 @@ import tempfile
 from pathlib import Path
 
 SRCS = [
+    '00_common/dtc.c',
+    '00_common/debug_monitor.c',
+    '00_common/persist_store.c',
     '00_common/sync_proto.c',
     '00_common/host_frame.c',
     '10_phy/bsp_s3h2_v12.c',
@@ -51,6 +54,15 @@ MUTANTS = [
      '(th->ias_latency_ms <= EFR32_TEST_MAX_IAS_LATENCY_MS)', '(1)'),
     ('hil_disable_rssi_margin_gate', '70_application/75_core/efr32_test_harness.c',
      '((int32_t)th->rssi_min_dbm >= (int32_t)EFR32_TEST_MIN_RSSI_DBM)', '(1)'),
+    ('dtc_disable_critical_mil', '00_common/dtc.c',
+     'out->mil_on = ((out->active_count > 0u) || (out->critical_count > 0u)) ? 1u : 0u;',
+     'out->mil_on = (out->active_count > 0u) ? 1u : 0u;'),
+    ('dbg_skip_seqlock_odd_check', '00_common/debug_monitor.c',
+     'if ((s1 & 1UL) != 0UL)', 'if (0)'),
+    ('persist_disable_life_crc', '00_common/persist_store.c',
+     'return (rec->crc32 == expected) ? 1u : 0u;', 'return 1u; (void)expected;'),
+    ('persist_disable_dirty_power_loss', '00_common/persist_store.c',
+     'if (gw_dtc_raise(st->diag.dtc_words, GW_DTC_DIRTY_POWER_LOSS,', 'if (0 && gw_dtc_raise(st->diag.dtc_words, GW_DTC_DIRTY_POWER_LOSS,'),
 ]
 
 

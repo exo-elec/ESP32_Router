@@ -12,3 +12,4 @@
 esp_err_t exo_ws_server_start(uint16_t port);
 void exo_ws_server_stop(void);
 void exo_ws_server_broadcast_text(const char *json_str, size_t len);
+uint8_t exo_ws_server_client_count(void);
