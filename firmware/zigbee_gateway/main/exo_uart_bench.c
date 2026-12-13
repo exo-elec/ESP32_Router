@@ -13,6 +13,7 @@
 #include "driver/uart.h"
 #include "esp_console.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -190,10 +191,40 @@ static int cmd_efr_version(int argc, char **argv)
     return (err == ESP_OK) ? 0 : 1;
 }
 
+static int cmd_wifi(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: wifi <ssid> [password]\n");
+        return 1;
+    }
+    const char *pass = (argc >= 3) ? argv[2] : "";
+    esp_err_t err = exo_gw_wifi_connect(argv[1], pass);
+    printf("wifi connect '%s' -> %s\n", argv[1], esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
+static int cmd_net_status(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    esp_netif_t *netif = NULL;
+    while ((netif = esp_netif_next_unsafe(netif)) != NULL) {
+        esp_netif_ip_info_t ip;
+        const char *desc = esp_netif_get_desc(netif);
+        if (esp_netif_get_ip_info(netif, &ip) == ESP_OK) {
+            printf("netif=%s ip=" IPSTR " mask=" IPSTR " gw=" IPSTR "\n",
+                   desc ? desc : "?", IP2STR(&ip.ip), IP2STR(&ip.netmask), IP2STR(&ip.gw));
+        }
+    }
+    return 0;
+}
+
 static void register_console_commands(void)
 {
     const esp_console_cmd_t cmds[] = {
         { .command = "status",      .help = "Show gateway & EFR32 status",           .func = &cmd_status },
+        { .command = "net-status",  .help = "Show Ethernet/Wi-Fi IPv4 addresses",    .func = &cmd_net_status },
+        { .command = "wifi",        .help = "Connect Wi-Fi STA: wifi <ssid> [pass]", .func = &cmd_wifi },
         { .command = "permit-join", .help = "Open Zigbee join window [seconds]",     .func = &cmd_permit_join },
         { .command = "test-start",  .help = "Start EFR32 bench test [rf|hil]",       .func = &cmd_test_start },
         { .command = "test-report", .help = "Print 7-gate EFR32 test JSON verdict",  .func = &cmd_test_report },

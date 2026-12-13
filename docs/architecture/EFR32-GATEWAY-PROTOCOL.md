@@ -70,8 +70,23 @@ When wired per [`docs/hardware/PINS.md`](../hardware/PINS.md) Section 5 (`460800
 
 ---
 
-## 4. Phase 2 — OpenThread Border Router & Matter 1.5 Readiness
+## 4. Compatibility Audit (`IWR6843 + EFR32_Zigbee` ↔ `ESP32_Router` ↔ `EFR32_Flutter`)
+
+Audited directly against `EFR32_Zigbee/config/zcl/zcl_config.zap`, `EFR32_Zigbee/app.c`, `EFR32_Zigbee/EFR32_Zigbee.slcp`, and `EFR32_Flutter/lib/models/vitals_reading.dart`:
+
+| Feature Group | Current Status Over Zigbee | Gap / Root Cause | Action Needed |
+|---|---|---|---|
+| **Core Vitals & Sleep (EP1–EP4, EP6):** Occupancy, HR, RR, Quality, Sleep State, Awake Stage | **Compatible now** | `EFR32_Zigbee/config/zcl/zcl_config.zap` ships with `reporting: []` (0 default reporting entries). | **Solved on `ESP32_Router`:** `interview_joined_efr32()` automatically sends 7 ZDO `Bind_req` + 7 ZCL `Configure Reporting` (`max=30 s < 65 s` guard) on `DEVICE_ANNCE`. |
+| **Fall / Bed-Exit / Radar-Trouble (EP5 IAS Zone `0x0500`)** | **Fallback works now; native CIE enroll needs ZAP edit** | `zcl_config.zap` EP5 has `0x0002` (`zone status`, reportable) but is **missing mandatory `0x0010` (`IAS_CIE_Address`), `0x0011` (`Zone_ID`), and `ZoneStatusChangeNotification`/`ZoneEnrollResponse` commands**. | 1) Immediate fallback active via `Configure Reporting` on `0x0500/0x0002` (`min=0 s`).<br>2) Add `0x0010`, `0x0011`, and IAS commands to `EFR32_Zigbee/config/zcl/zcl_config.zap` + regenerate ZAP so `sl_zigbee_af_ias_zone_server_update_zone_status()` delivers native sub-2 s CIE notifications. |
+| **3rd-Party Zigbee Smart Plugs (`plug.*`)** | **Coordinator ready** | `ESP32_Router` EP10 already registers `On/Off (0x0006)` client; plug device-table mapping needed when pairing specific plugs. | Add paired-plug short-addr table & `0x0006` / `0x0B04` command dispatch in `firmware/zigbee_gateway`. |
+| **Extended Radar Telemetry:** 4D `posture`, 2D `(tx, ty, active_zone_type)`, 4-person `co_sleepers[]`, HRV (`RMSSD/SDNN`), `resp_pause_flag`, `hvac_pmv_band`, `fan_3d_vetoed`, `radome_blocked`, `ddisp_um` | **BLE / Wired UART only (not on ZCL today)** | Standard ZCL EP1–EP6 have no standard cluster attributes for 4D radar point-cloud posture, 4-person co-sleep, HRV, or room coordinates. | Add **1 Manufacturer-Specific ZCL Cluster `0xFC00`** (mfg code `0x1049`, already configured in `zcl_config.zap`) on EP1 in both `EFR32_Zigbee` and `ESP32_Router`, packing compact binary payloads (`<= 64 B` unfragmented APS). |
+| **Bidirectional Control Over Zigbee:** `flash_zone.push/pull` (1–12 room zones), 128 B `vital_params_store_t` OTA tuning, `ir.*` remote blaster (`EFR32 PD02 IR_TX`) | **BLE / Wired UART only (not on ZCL today)** | Currently carried over BLE GATT (`ble_gatt_vitals`) or wired `host_frame` Stream 2/4 (`zone_cli`), not ZCL. | Route as client→server commands on the same `0xFC00` cluster (`0x01=ZONE_CMD`, `0x02=PARAMS_CHUNK`, `0x03=IR_TX`, `0x04=TELEMETRY_EXT`) — reuses existing `zone_cli`, `vital_params`, and `sync_proto` parsers with zero duplication. |
+
+---
+
+## 5. Phase 2 — OpenThread Border Router & Matter 1.5 Readiness
 
 Once `EFR32MG26` adds Matter-over-Thread firmware (`SiliconLabs/matter` / Simplicity SDK Matter):
 1. Flash `firmware/thread_br/` onto ESP32-S3 (`USB2`). The same ESP32-H2 `ot_rcp` image boots Thread 1.4 automatically over W5500 Ethernet with SRP, mDNS, NAT64, TREL, and the Espressif Web GUI (`http://esp-ot-br.local`).
 2. For full Matter 1.5 Border Router Management cluster support (`ThreadBorderRouterManagement` `SetActiveDatasetRequest` via `chip-tool`), build `TexasInstruments/matter` `matter-v1.5-ti/examples/thread-br-app/esp32` (or `espressif/esp-matter` `examples/thread_border_router`) using the exact verified `ESP32-S3` + `ESP32-H2` pinout and 4 MB/8 MB flash constraints documented in [`docs/hardware/PINS.md`](../hardware/PINS.md) and [`docs/hardware/SCHEMATICS.md`](../hardware/SCHEMATICS.md).
+3. Note on Matter 1.5 feature parity: Standard Matter 1.5 covers Occupancy and basic alarms natively, so EXO's Sleep Stage, 4D Posture, 4-person Co-Sleep, and Room Zones will still require a vendor-specific Matter cluster (or a Matter Bridge running on `ESP32_Router` that exposes standard Occupancy/Alarm to Apple Home / Google Home while keeping full telemetry on `ws://<gateway>:8765/vitals`).

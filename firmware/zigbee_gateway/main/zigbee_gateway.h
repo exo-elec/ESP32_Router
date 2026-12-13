@@ -107,4 +107,5 @@ typedef struct {
 exo_gw_runtime_t *exo_gw_get_runtime(void);
 uint32_t exo_gw_now_ms(void);
 esp_err_t exo_gw_open_permit_join(uint8_t seconds);
+esp_err_t exo_gw_wifi_connect(const char *ssid, const char *password);
 void exo_gw_publish_current_vitals(void);

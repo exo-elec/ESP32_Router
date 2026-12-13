@@ -15,13 +15,12 @@
 #include "esp_err.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "mdns.h"
 #include "nvs_flash.h"
 #include "protocol_examples_common.h"
-#if CONFIG_EXAMPLE_CONNECT_WIFI
-#include "esp_wifi.h"
-#endif
 #if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
 #include "esp_coexist.h"
 #endif
@@ -32,10 +31,13 @@
 
 #include "esp_zigbee.h"
 #include "ezbee/zha.h"
+#include "ezbee/zdo/zdo_bind_mgmt.h"
+#include "ezbee/zcl/zcl_general_cmd.h"
 #include "ezbee/zcl/cluster/analog_input_desc.h"
 #include "ezbee/zcl/cluster/ias_zone.h"
 #include "ezbee/zcl/cluster/multistate_input_desc.h"
 #include "ezbee/zcl/cluster/occupancy_sensing_desc.h"
+#include "ezbee/zcl/cluster/on_off_desc.h"
 
 #include "exo_uart_bench.h"
 #include "exo_ws_server.h"
@@ -97,31 +99,218 @@ static void stale_check_timer_cb(void *arg)
     }
 }
 
-static esp_err_t exo_connect_netif(void)
-{
-#if CONFIG_EXAMPLE_CONNECT_WIFI
-    wifi_ps_type_t ps_type = WIFI_PS_NONE;
-#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
-    ps_type = WIFI_PS_MIN_MODEM;
-#endif
-#endif
+static bool s_wifi_inited = false;
+static bool s_ws_started = false;
 
+static void on_got_ip_event(void *arg, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    (void)arg;
+    (void)base;
+    (void)event_id;
+    ip_event_got_ip_t *ev = (ip_event_got_ip_t *)event_data;
+    ESP_LOGI(TAG, "Got IPv4: " IPSTR " (gw=" IPSTR ")",
+             IP2STR(&ev->ip_info.ip), IP2STR(&ev->ip_info.gw));
+    if (!s_ws_started) {
+        if (exo_ws_server_start(CONFIG_EXO_WS_SERVER_PORT) == ESP_OK) {
+            s_ws_started = true;
+        }
+    }
+}
+
+static void on_wifi_event(void *arg, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    (void)arg;
+    (void)base;
+    if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t *ev = (wifi_event_sta_disconnected_t *)event_data;
+        ESP_LOGW(TAG, "Wi-Fi STA disconnected (reason=%u; for iPhone hotspot enable Maximize Compatibility for 2.4 GHz)",
+                 (unsigned)ev->reason);
+    } else if (event_id == WIFI_EVENT_STA_CONNECTED) {
+        ESP_LOGI(TAG, "Wi-Fi STA associated with AP, awaiting DHCP...");
+    }
+}
+
+esp_err_t exo_gw_wifi_connect(const char *ssid, const char *password)
+{
+    if ((ssid == NULL) || (ssid[0] == '\0')) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_wifi_inited) {
+        if (esp_netif_get_handle_from_ifkey("WIFI_STA_DEF") == NULL) {
+            esp_netif_create_default_wifi_sta();
+        }
+        wifi_mode_t cur_mode;
+        if (esp_wifi_get_mode(&cur_mode) != ESP_OK) {
+            wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+            ESP_RETURN_ON_ERROR(esp_wifi_init(&init_cfg), TAG, "esp_wifi_init failed");
+            ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "wifi storage failed");
+            ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "wifi mode failed");
+            ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start failed");
+        }
+        s_wifi_inited = true;
+    }
+
+    wifi_config_t wcfg;
+    memset(&wcfg, 0, sizeof(wcfg));
+    strncpy((char *)wcfg.sta.ssid, ssid, sizeof(wcfg.sta.ssid) - 1);
+    if ((password != NULL) && (password[0] != '\0')) {
+        strncpy((char *)wcfg.sta.password, password, sizeof(wcfg.sta.password) - 1);
+        wcfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+        wcfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+    } else {
+        wcfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    }
+    (void)esp_wifi_disconnect();
+    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wcfg), TAG, "wifi set_config failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_connect(), TAG, "wifi connect failed");
+    ESP_LOGI(TAG, "Connecting Wi-Fi STA to SSID '%s'...", ssid);
+    return ESP_OK;
+}
+
+static void net_backbone_task(void *pvParameters)
+{
+    (void)pvParameters;
+    ESP_LOGI(TAG, "Starting Ethernet/Wi-Fi backbone (non-blocking w.r.t. Zigbee & USB2 CLI)...");
+    if (example_connect() == ESP_OK) {
+        ESP_LOGI(TAG, "Backbone network connected");
+        if (!s_ws_started) {
+            if (exo_ws_server_start(CONFIG_EXO_WS_SERVER_PORT) == ESP_OK) {
+                s_ws_started = true;
+            }
+        }
+    } else {
+        ESP_LOGW(TAG, "Backbone auto-connect did not finish; use `wifi <ssid> <pass>` on USB2 console");
+    }
+    vTaskDelete(NULL);
+}
+
+static esp_err_t exo_init_netif_async(void)
+{
     ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "Failed to initialize network interface");
     ESP_RETURN_ON_ERROR(esp_event_loop_create_default(), TAG, "Failed to create event loop");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &on_got_ip_event, NULL),
+                        TAG, "Failed to register STA IP handler");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, &on_got_ip_event, NULL),
+                        TAG, "Failed to register ETH IP handler");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &on_wifi_event, NULL),
+                        TAG, "Failed to register Wi-Fi event handler");
 
 #if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
     esp_coex_wifi_i154_enable();
 #endif
 
-    ESP_RETURN_ON_ERROR(example_connect(), TAG, "Failed to connect Ethernet/Wi-Fi backbone");
-
-#if CONFIG_EXAMPLE_CONNECT_WIFI
-    ESP_RETURN_ON_ERROR(esp_wifi_set_ps(ps_type), TAG, "Failed to set Wi-Fi power save");
-#endif
-
     ESP_ERROR_CHECK(mdns_init());
     ESP_ERROR_CHECK(mdns_hostname_set("exo-zb-gw"));
+    (void)mdns_service_add("EXO Zigbee Gateway", "_http", "_tcp", CONFIG_EXO_WS_SERVER_PORT, NULL, 0);
+
+    /* Start WebSocket/REST server immediately and bring up Ethernet/Wi-Fi asynchronously
+     * so unplugging the LAN cable never blocks Zigbee or USB2 console bring-up. */
+    if (exo_ws_server_start(CONFIG_EXO_WS_SERVER_PORT) == ESP_OK) {
+        s_ws_started = true;
+    }
+    xTaskCreate(net_backbone_task, "net_backbone", 4096, NULL, 4, NULL);
     return ESP_OK;
+}
+
+static void bind_req_cb(const ezb_zdp_bind_req_result_t *result, void *user_ctx)
+{
+    uint16_t cluster_id = (uint16_t)(uintptr_t)user_ctx;
+    if ((result != NULL) && (result->error == EZB_ERR_NONE) && (result->rsp != NULL)) {
+        ESP_LOGI(TAG, "ZDO Bind cluster 0x%04x -> status=0x%02x",
+                 (unsigned)cluster_id, (unsigned)result->rsp->status);
+    } else {
+        ESP_LOGW(TAG, "ZDO Bind cluster 0x%04x failed", (unsigned)cluster_id);
+    }
+}
+
+/* Automatic Zigbee 3.0 interview for newly joined EFR32_Zigbee router:
+ *   1) Bind EP1..EP6 server clusters to our Coordinator EP10 so SiSDK zigbee_reporting has a destination
+ *   2) Send ZCL Configure Reporting (0x06) for all 7 attributes (max_interval=30 s < 65 s stale guard),
+ *      since EFR32_Zigbee zcl_config.zap ships with an empty default reporting table
+ *   3) Write our Coordinator IEEE address to EFR32 EP5 IAS_CIE_Address (0x0010) for unsolicited fall alerts */
+static void interview_joined_efr32(uint16_t short_addr, const ezb_extaddr_t *dev_ieee)
+{
+    static const struct {
+        uint8_t  src_ep;
+        uint16_t cluster_id;
+        uint16_t attr_id;
+        uint8_t  attr_type;
+        uint16_t min_s;
+        uint16_t max_s;
+        float    delta_f;
+        uint16_t delta_u16;
+    } k_subs[] = {
+        { ZCL_EFR32_EP_OCCUPANCY_HR,   ZCL_EFR32_CLUSTER_OCCUPANCY,  ZCL_EFR32_ATTR_OCCUPANCY,        EZB_ZCL_ATTR_TYPE_MAP8,   0u, 30u, 0.0f, 0u },
+        { ZCL_EFR32_EP_OCCUPANCY_HR,   ZCL_EFR32_CLUSTER_ANALOG_IN,  ZCL_EFR32_ATTR_PRESENT_VALUE,    EZB_ZCL_ATTR_TYPE_SINGLE, 1u, 30u, 0.5f, 0u },
+        { ZCL_EFR32_EP_RESPIRATION,    ZCL_EFR32_CLUSTER_ANALOG_IN,  ZCL_EFR32_ATTR_PRESENT_VALUE,    EZB_ZCL_ATTR_TYPE_SINGLE, 1u, 30u, 0.5f, 0u },
+        { ZCL_EFR32_EP_SIGNAL_QUALITY, ZCL_EFR32_CLUSTER_ANALOG_IN,  ZCL_EFR32_ATTR_PRESENT_VALUE,    EZB_ZCL_ATTR_TYPE_SINGLE, 2u, 30u, 5.0f, 0u },
+        { ZCL_EFR32_EP_SLEEP_STATE,    ZCL_EFR32_CLUSTER_MULTISTATE, ZCL_EFR32_ATTR_PRESENT_VALUE,    EZB_ZCL_ATTR_TYPE_UINT16, 1u, 30u, 0.0f, 1u },
+        { ZCL_EFR32_EP_SAFETY_IAS,     ZCL_EFR32_CLUSTER_IAS_ZONE,   ZCL_EFR32_ATTR_IAS_STATUS,       EZB_ZCL_ATTR_TYPE_MAP16,  0u, 30u, 0.0f, 0u },
+        { ZCL_EFR32_EP_AWAKE_STAGE,    ZCL_EFR32_CLUSTER_MULTISTATE, ZCL_EFR32_ATTR_PRESENT_VALUE,    EZB_ZCL_ATTR_TYPE_UINT16, 1u, 30u, 0.0f, 1u },
+    };
+
+    ezb_extaddr_t coord_ieee;
+    ezb_nwk_get_extended_address(&coord_ieee);
+
+    for (size_t i = 0; i < (sizeof(k_subs) / sizeof(k_subs[0])); i++) {
+        ezb_zdo_bind_req_t req;
+        memset(&req, 0, sizeof(req));
+        req.dst_nwk_addr = short_addr;
+        req.field.src_addr = *dev_ieee;
+        req.field.src_ep = k_subs[i].src_ep;
+        req.field.cluster_id = k_subs[i].cluster_id;
+        req.field.dst_addr_mode = 0x03u; /* 64-bit extended IEEE destination */
+        req.field.dst_addr.extended_addr = coord_ieee;
+        req.field.dst_ep = ESP_ZIGBEE_CUSTOM_GATEWAY_EP_ID;
+        req.cb = bind_req_cb;
+        req.user_ctx = (void *)(uintptr_t)k_subs[i].cluster_id;
+        (void)ezb_zdo_bind_req(&req);
+
+        ezb_zcl_config_report_record_t rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.direction = EZB_ZCL_REPORTING_SEND;
+        rec.attr_id = k_subs[i].attr_id;
+        rec.client.attr_type = k_subs[i].attr_type;
+        rec.client.min_interval = k_subs[i].min_s;
+        rec.client.max_interval = k_subs[i].max_s;
+        if (k_subs[i].attr_type == EZB_ZCL_ATTR_TYPE_SINGLE) {
+            rec.client.reportable_change.f32 = k_subs[i].delta_f;
+        } else if (k_subs[i].attr_type == EZB_ZCL_ATTR_TYPE_UINT16) {
+            rec.client.reportable_change.u16 = k_subs[i].delta_u16;
+        }
+
+        ezb_zcl_config_report_cmd_t cfg_cmd;
+        memset(&cfg_cmd, 0, sizeof(cfg_cmd));
+        cfg_cmd.cmd_ctrl.dst_addr.addr_mode = EZB_ADDR_MODE_SHORT;
+        cfg_cmd.cmd_ctrl.dst_addr.u.short_addr = short_addr;
+        cfg_cmd.cmd_ctrl.dst_ep = k_subs[i].src_ep;
+        cfg_cmd.cmd_ctrl.src_ep = ESP_ZIGBEE_CUSTOM_GATEWAY_EP_ID;
+        cfg_cmd.cmd_ctrl.cluster_id = k_subs[i].cluster_id;
+        cfg_cmd.payload.record_number = 1u;
+        cfg_cmd.payload.record_field = &rec;
+        (void)ezb_zcl_config_report_cmd_req(&cfg_cmd);
+    }
+
+    /* Write Coordinator IEEE into EP5 IAS Zone attr 0x0010 (IAS_CIE_Address) */
+    ezb_zcl_attribute_t cie_attr;
+    memset(&cie_attr, 0, sizeof(cie_attr));
+    cie_attr.id = 0x0010u;
+    cie_attr.data.type = EZB_ZCL_ATTR_TYPE_EUI64;
+    cie_attr.data.size = sizeof(coord_ieee);
+    cie_attr.data.value = &coord_ieee;
+
+    ezb_zcl_write_attr_cmd_t write_cmd;
+    memset(&write_cmd, 0, sizeof(write_cmd));
+    write_cmd.cmd_ctrl.dst_addr.addr_mode = EZB_ADDR_MODE_SHORT;
+    write_cmd.cmd_ctrl.dst_addr.u.short_addr = short_addr;
+    write_cmd.cmd_ctrl.dst_ep = ZCL_EFR32_EP_SAFETY_IAS;
+    write_cmd.cmd_ctrl.src_ep = ESP_ZIGBEE_CUSTOM_GATEWAY_EP_ID;
+    write_cmd.cmd_ctrl.cluster_id = ZCL_EFR32_CLUSTER_IAS_ZONE;
+    write_cmd.payload.attr_number = 1u;
+    write_cmd.payload.attr_field = &cie_attr;
+    (void)ezb_zcl_write_attr_cmd_req(&write_cmd);
+
+    ESP_LOGI(TAG, "Queued 7 ZDO binds + 7 Configure Reporting + IAS CIE write for EFR32 node 0x%04hx", short_addr);
 }
 
 static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
@@ -186,6 +375,7 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
             efr32_test_harness_on_device_join(&s_rt.test_harness, p->short_addr, exo_gw_now_ms());
             xSemaphoreGive(s_rt.lock);
         }
+        interview_joined_efr32(p->short_addr, &p->device_addr);
     } break;
     case EZB_ZDO_SIGNAL_LEAVE_INDICATION: {
         const ezb_zdo_signal_leave_indication_params_t *p = ezb_app_signal_get_params(app_signal);
@@ -204,17 +394,17 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
 static size_t zcl_attr_wire_len(uint8_t attr_type)
 {
     switch (attr_type) {
-    case EZB_ZCL_ATTR_TYPE_8BITMAP:
-    case EZB_ZCL_ATTR_TYPE_U8:
+    case EZB_ZCL_ATTR_TYPE_MAP8:
+    case EZB_ZCL_ATTR_TYPE_UINT8:
     case EZB_ZCL_ATTR_TYPE_BOOL:
         return 1u;
-    case EZB_ZCL_ATTR_TYPE_16BITMAP:
-    case EZB_ZCL_ATTR_TYPE_U16:
-    case EZB_ZCL_ATTR_TYPE_S16:
+    case EZB_ZCL_ATTR_TYPE_MAP16:
+    case EZB_ZCL_ATTR_TYPE_UINT16:
+    case EZB_ZCL_ATTR_TYPE_INT16:
         return 2u;
     case EZB_ZCL_ATTR_TYPE_SINGLE:
-    case EZB_ZCL_ATTR_TYPE_U32:
-    case EZB_ZCL_ATTR_TYPE_S32:
+    case EZB_ZCL_ATTR_TYPE_UINT32:
+    case EZB_ZCL_ATTR_TYPE_INT32:
         return 4u;
     default:
         return 0u;
@@ -353,6 +543,8 @@ static esp_err_t create_exo_gateway_device(void)
         ep_desc, ezb_zcl_multistate_input_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_CLIENT));
     ezb_af_endpoint_add_cluster_desc(
         ep_desc, ezb_zcl_ias_zone_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_CLIENT));
+    ezb_af_endpoint_add_cluster_desc(
+        ep_desc, ezb_zcl_on_off_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_CLIENT));
 
     ESP_ERROR_CHECK(ezb_af_device_add_endpoint_desc(dev_desc, ep_desc));
     ESP_ERROR_CHECK(ezb_af_device_desc_register(dev_desc));
@@ -376,8 +568,7 @@ static void esp_zigbee_stack_main_task(void *pvParameters)
     ESP_ERROR_CHECK(esp_zigbee_rcp_update());
 #endif
 
-    ESP_ERROR_CHECK(exo_connect_netif());
-    ESP_ERROR_CHECK(exo_ws_server_start(CONFIG_EXO_WS_SERVER_PORT));
+    ESP_ERROR_CHECK(exo_init_netif_async());
     ESP_ERROR_CHECK(exo_uart_bench_start());
 
     ezb_aps_secur_enable_distributed_security(false);

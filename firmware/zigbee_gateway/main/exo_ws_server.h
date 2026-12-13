@@ -2,7 +2,7 @@
  * SPDX-FileCopyrightText: 2026 EXO-ELEC contributors
  * SPDX-License-Identifier: MIT
  *
- * Official ESP-IDF esp_http_server WebSocket (/vitals) & REST (/api/v1/*) server interface.
+ * Official ESP-IDF esp_http_server WebSocket (/vitals) & REST (/api/v1/...) server interface.
  */
 #pragma once
 

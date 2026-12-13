@@ -241,7 +241,7 @@ static esp_err_t api_permit_join_handler(httpd_req_t *req)
 static esp_err_t api_test_start_handler(httpd_req_t *req)
 {
     uint8_t mode = EFR32_TEST_MODE_RF_ONLY;
-    if ((req->uri != NULL) && (strstr(req->uri, "mode=hil") != NULL)) {
+    if (strstr(req->uri, "mode=hil") != NULL) {
         mode = EFR32_TEST_MODE_FULL_HIL;
     }
     exo_gw_runtime_t *rt = exo_gw_get_runtime();

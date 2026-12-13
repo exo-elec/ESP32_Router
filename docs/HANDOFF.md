@@ -2,7 +2,11 @@
 
 > **Current Verification Status (2026-12-13):**
 > - **Verified on host/CI (`python3 tools/run_checks.py`):** Official V1.2/V1.3 + Sub-Ethernet W5500 schematic audit, pinmux sync (`docs/hardware/PINS.md` ↔ `00_common/board_pins.h` ↔ `firmware/*/sdkconfig.defaults`), strict C89 compile & OSI 7-layer rules (`00_common`..`70_application`), V1.2 4 MB default & V1.3 8 MB partition budgets, cross-repo byte-identical `sync_proto` + `host_frame` golden vectors, `EFR32_Flutter` WebSocket JSON parity, and `16/16` mutation tests.
-> - **Pending physical hardware & ESP-IDF toolchain:** Building with ESP-IDF `v5.5.6`, flashing the two chips (`ESP32-H2` + `ESP32-S3`), confirming W5500 Ethernet DHCP IP, joining `EFR32_Zigbee`, and recording real RF RSSI/LQI and WebSocket bench captures.
+> - **Verified with real ESP-IDF `v5.5.5` cross-compilation (`esp32h2` + `esp32s3`):** All 3 firmware binaries compiled and linked cleanly for V1.2 4 MB + W5500:
+>   - `esp_ot_rcp.bin` (`208,944` B, 80% free — auto-packed into both S3 images)
+>   - `exo_zigbee_gateway.bin` (`1,211,712` B, 54% free of 2.5 MB slot; `rcp_fw.bin` at `0x2a1000`)
+>   - `exo_thread_br.bin` (`1,315,296` B, 58% free of 3.0 MB slot; `web_storage.bin` at `0x310000`, `rcp_fw.bin` at `0x342000`)
+> - **Pending physical board flashing & RF bench run:** Attach USB2 (`303a:1001`) into WSL2 via `usbipd`, flash ESP32-S3 (which auto-flashes ESP32-H2), verify W5500 Ethernet / iPhone Wi-Fi hotspot IP, join `EFR32_Zigbee`, and record live RF RSSI/LQI & WebSocket captures.
 
 ---
 
