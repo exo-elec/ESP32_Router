@@ -2,25 +2,323 @@
  * SPDX-FileCopyrightText: 2026 EXO-ELEC contributors
  * SPDX-License-Identifier: MIT
  *
- * J4 UART0 (GPIO43 TX / GPIO44 RX @ 460800 8N1) EFR32 HIL bridge + USB2 esp_console CLI.
+ * J4 UART0 (GPIO43 TX / GPIO44 RX @ 460800 8N1) EFR32 HIL bridge +
+ * USB2 (USB-Serial-JTAG) dual-mode transport:
+ *   - Boots in clean human ASCII `exo-gw> ` CLI mode (zero escape-sequence noise).
+ *   - Automatically switches to CRC-32 `host_frame` v1 (0xA5 0x5A, Streams 1..5) upon
+ *     receiving a valid binary frame from ESP32_HOST, redirecting ESP_LOG to Stream 5
+ *     and serving Stream 1 Zigbee vitals, Stream 2 CLI, Stream 3 1 Hz telemetry, and
+ *     Stream 4 binary RPC without frame/log interleaving.
  */
 #include "exo_uart_bench.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "driver/uart.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_console.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "10_phy/bsp_s3h2_v12.h"
+#include "20_datalink/usb_host_link.h"
 #include "zigbee_gateway.h"
 
 static const char *TAG = "EXO_BENCH";
+
+static SemaphoreHandle_t s_usb_lock = NULL;
+static usb_host_link_t   s_usb_link;
+static vprintf_like_t    s_orig_vprintf = NULL;
+static volatile bool     s_framed_flag = false;
+
+/* ASCII mode line accumulator (human interactive exo-gw> CLI). */
+static char   s_ascii_line[160];
+static size_t s_ascii_len = 0;
+
+/* Lock hierarchy invariant: ALWAYS `s_usb_lock` -> `rt->lock` (NEVER reverse).
+ * Framed ESP_LOG hook uses non-blocking try-lock (timeout 0) so logging inside any mutex never deadlocks. */
+
+static void usb_write_raw_str(const char *s)
+{
+    if (s != NULL) {
+        size_t n = strlen(s);
+        if (n > 0) {
+            (void)usb_serial_jtag_write_bytes(s, n, pdMS_TO_TICKS(20));
+        }
+    }
+}
+
+static size_t usb_link_write_cb(const uint8_t *data, size_t len, void *user)
+{
+    (void)user;
+    if ((data == NULL) || (len == 0u)) {
+        return 0u;
+    }
+    int n = usb_serial_jtag_write_bytes(data, len, 0);
+    return (n > 0) ? (size_t)n : 0u;
+}
+
+static int framed_log_vprintf(const char *fmt, va_list ap)
+{
+    char line[USB_LINK_LOG_SLOT_MAX];
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    if (n <= 0) {
+        return 0;
+    }
+    size_t len = ((size_t)n >= sizeof(line)) ? (sizeof(line) - 1u) : (size_t)n;
+    while ((len > 0u) && ((line[len - 1u] == '\n') || (line[len - 1u] == '\r'))) {
+        len--;
+    }
+    if ((len > 0u) && (s_usb_lock != NULL)) {
+        if (xSemaphoreTakeRecursive(s_usb_lock, 0) == pdTRUE) {
+            (void)usb_host_link_push_log(&s_usb_link, line, (uint16_t)len);
+            xSemaphoreGiveRecursive(s_usb_lock);
+        }
+    }
+    return n;
+}
+
+static void usb_link_mode_cb_impl(uint8_t framed_active, void *user)
+{
+    (void)user;
+    s_framed_flag = (framed_active != 0u);
+    if (framed_active != 0u) {
+        s_ascii_len = 0;
+        if (s_orig_vprintf == NULL) {
+            s_orig_vprintf = esp_log_set_vprintf(framed_log_vprintf);
+        } else {
+            (void)esp_log_set_vprintf(framed_log_vprintf);
+        }
+    } else {
+        if (s_orig_vprintf != NULL) {
+            (void)esp_log_set_vprintf(s_orig_vprintf);
+        }
+        usb_write_raw_str("\r\nexo-gw> ");
+    }
+}
+
+static size_t format_netifs_json(char *out, size_t cap)
+{
+    size_t pos = 0;
+    int n = snprintf(out, cap, "[");
+    if ((n < 0) || ((size_t)n >= cap)) {
+        return 0;
+    }
+    pos = (size_t)n;
+    bool first = true;
+    esp_netif_t *netif = NULL;
+    while ((netif = esp_netif_next_unsafe(netif)) != NULL) {
+        esp_netif_ip_info_t ip;
+        const char *desc = esp_netif_get_desc(netif);
+        if (esp_netif_get_ip_info(netif, &ip) == ESP_OK) {
+            n = snprintf(out + pos, cap - pos,
+                         "%s{\"netif\":\"%s\",\"ip\":\"" IPSTR "\",\"mask\":\"" IPSTR "\",\"gw\":\"" IPSTR "\"}",
+                         first ? "" : ",",
+                         desc ? desc : "?",
+                         IP2STR(&ip.ip), IP2STR(&ip.netmask), IP2STR(&ip.gw));
+            if ((n < 0) || ((size_t)n >= (cap - pos))) {
+                break;
+            }
+            pos += (size_t)n;
+            first = false;
+        }
+    }
+    if ((pos + 2u) < cap) {
+        out[pos++] = ']';
+        out[pos] = '\0';
+        return pos;
+    }
+    return 0;
+}
+
+static size_t format_zcl_vitals_json(char *out, size_t cap)
+{
+    exo_gw_runtime_t *rt = exo_gw_get_runtime();
+    zcl_efr32_snapshot_t snap;
+    size_t len = 0;
+
+    if (xSemaphoreTake(rt->lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        zcl_efr32_snapshot(&rt->zcl, &snap);
+        len = ws_codec_format_vitals_json(&rt->ws_codec, &snap, out, cap);
+        xSemaphoreGive(rt->lock);
+    }
+    return len;
+}
+
+static uint8_t usb_link_ctrl_cb_impl(uint8_t        cmd,
+                                     const uint8_t *body,
+                                     uint16_t       body_len,
+                                     uint8_t       *reply_body,
+                                     uint16_t       reply_cap,
+                                     uint16_t      *out_reply_len,
+                                     uint8_t       *out_post_action,
+                                     void          *user)
+{
+    (void)user;
+    *out_reply_len = 0u;
+    *out_post_action = USB_LINK_POST_NONE;
+
+    switch (cmd) {
+    case USB_CTRL_CMD_GET_INFO: {
+        size_t n = exo_gw_format_info_json((char *)reply_body, reply_cap);
+        *out_reply_len = (uint16_t)n;
+        return (n > 0u) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_GET_DIAG: {
+        size_t n = exo_gw_format_diag_json((char *)reply_body, reply_cap);
+        *out_reply_len = (uint16_t)n;
+        return (n > 0u) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_CLEAR_DTC:
+        return (exo_gw_clear_all_dtcs() == ESP_OK) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    case USB_CTRL_CMD_GET_DEBUG: {
+        size_t n = exo_gw_format_debug_json((char *)reply_body, reply_cap);
+        *out_reply_len = (uint16_t)n;
+        return (n > 0u) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_SYNC_UTC: {
+        if ((body == NULL) || (body_len != 4u)) {
+            return HOST_CTRL_STATUS_BAD_ARGS;
+        }
+        uint32_t utc_s = (uint32_t)body[0]
+                       | ((uint32_t)body[1] << 8u)
+                       | ((uint32_t)body[2] << 16u)
+                       | ((uint32_t)body[3] << 24u);
+        return (exo_gw_sync_utc(utc_s) == ESP_OK) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BAD_ARGS;
+    }
+    case USB_CTRL_CMD_PERMIT_JOIN: {
+        uint8_t sec = ((body != NULL) && (body_len >= 1u)) ? body[0] : 180u;
+        return (exo_gw_open_permit_join(sec) == ESP_OK) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_TEST_START: {
+        uint8_t mode = ((body != NULL) && (body_len >= 1u) && (body[0] == 1u))
+                       ? EFR32_TEST_MODE_FULL_HIL : EFR32_TEST_MODE_RF_ONLY;
+        exo_gw_runtime_t *rt = exo_gw_get_runtime();
+        if (xSemaphoreTake(rt->lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+            zcl_efr32_init(&rt->zcl);
+            efr32_uart_mux_init(&rt->uart_mux);
+            ws_codec_init(&rt->ws_codec);
+            efr32_test_harness_start(&rt->test_harness, mode, 0u, exo_gw_now_ms());
+            xSemaphoreGive(rt->lock);
+            return HOST_CTRL_STATUS_OK;
+        }
+        return HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_TEST_REPORT: {
+        exo_gw_runtime_t *rt = exo_gw_get_runtime();
+        size_t n = 0;
+        if (xSemaphoreTake(rt->lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+            n = efr32_test_harness_format_json(&rt->test_harness, &rt->zcl, &rt->uart_mux,
+                                               &rt->ws_codec, (char *)reply_body, reply_cap);
+            xSemaphoreGive(rt->lock);
+        }
+        *out_reply_len = (uint16_t)n;
+        return (n > 0u) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_WIFI_CONNECT: {
+        if ((body == NULL) || (body_len < 2u)) {
+            return HOST_CTRL_STATUS_BAD_ARGS;
+        }
+        const char *ssid = (const char *)body;
+        size_t ssid_len = strnlen(ssid, body_len);
+        if ((ssid_len == 0u) || (ssid_len >= body_len)) {
+            return HOST_CTRL_STATUS_BAD_ARGS;
+        }
+        const char *pass = "";
+        if ((ssid_len + 1u) < body_len) {
+            pass = (const char *)(body + ssid_len + 1u);
+        }
+        return (exo_gw_wifi_connect(ssid, pass) == ESP_OK) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BAD_ARGS;
+    }
+    case USB_CTRL_CMD_CLEAN_REBOOT:
+        *out_post_action = USB_LINK_POST_CLEAN_REBOOT;
+        return HOST_CTRL_STATUS_OK;
+    case USB_CTRL_CMD_GET_NET: {
+        size_t n = format_netifs_json((char *)reply_body, reply_cap);
+        *out_reply_len = (uint16_t)n;
+        return (n > 0u) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    case USB_CTRL_CMD_GET_ZCL: {
+        size_t n = format_zcl_vitals_json((char *)reply_body, reply_cap);
+        *out_reply_len = (uint16_t)n;
+        return (n > 0u) ? HOST_CTRL_STATUS_OK : HOST_CTRL_STATUS_BUSY;
+    }
+    default:
+        return HOST_CTRL_STATUS_UNKNOWN_CMD;
+    }
+}
+
+static void usb_link_post_tx_cb_impl(uint8_t action, void *user)
+{
+    (void)user;
+    if (action == USB_LINK_POST_CLEAN_REBOOT) {
+        exo_gw_clean_reboot();
+    }
+}
+
+static void usb_link_cli_rx_cb_impl(const uint8_t *data, uint16_t len, void *user)
+{
+    (void)user;
+    if ((data == NULL) || (len == 0u)) {
+        return;
+    }
+    char line[160];
+    size_t n = (len >= sizeof(line)) ? (sizeof(line) - 1u) : (size_t)len;
+    memcpy(line, data, n);
+    line[n] = '\0';
+    while ((n > 0u) && ((line[n - 1u] == '\r') || (line[n - 1u] == '\n'))) {
+        line[--n] = '\0';
+    }
+    if (n == 0u) {
+        return;
+    }
+    int cmd_ret = 0;
+    esp_err_t err = esp_console_run(line, &cmd_ret);
+    char ack[64];
+    int alen = snprintf(ack, sizeof(ack), "CLI,%s,rc=%d\n", esp_err_to_name(err), cmd_ret);
+    if (alen > 0) {
+        (void)usb_host_link_push_cli(&s_usb_link, (const uint8_t *)ack, (size_t)alen);
+    }
+}
+
+static void usb_link_ascii_cb_impl(uint8_t byte, void *user)
+{
+    (void)user;
+    if ((byte == '\r') || (byte == '\n')) {
+        usb_write_raw_str("\r\n");
+        if (s_ascii_len > 0u) {
+            s_ascii_line[s_ascii_len] = '\0';
+            int ret = 0;
+            esp_err_t err = esp_console_run(s_ascii_line, &ret);
+            if (err == ESP_ERR_NOT_FOUND) {
+                printf("Unrecognized command: %s\n", s_ascii_line);
+            } else if (err != ESP_OK && err != ESP_ERR_INVALID_ARG) {
+                printf("Command error: %s\n", esp_err_to_name(err));
+            }
+            fflush(stdout);
+            s_ascii_len = 0u;
+        }
+        usb_write_raw_str("exo-gw> ");
+    } else if ((byte == 0x08u) || (byte == 0x7Fu)) {
+        if (s_ascii_len > 0u) {
+            s_ascii_len--;
+            usb_write_raw_str("\b \b");
+        }
+    } else if ((byte >= 0x20u) && (byte <= 0x7Eu)) {
+        if ((s_ascii_len + 1u) < sizeof(s_ascii_line)) {
+            s_ascii_line[s_ascii_len++] = (char)byte;
+            (void)usb_serial_jtag_write_bytes(&byte, 1, pdMS_TO_TICKS(10));
+        }
+    }
+}
+
+/* ========================= Optional J4 UART0 EFR32 HIL Bridge ========================= */
 
 #if CONFIG_EXO_EFR32_BENCH_UART_ENABLE
 static void efr32_uart_rx_task(void *arg)
@@ -64,21 +362,20 @@ static void efr32_uart_rx_task(void *arg)
 esp_err_t exo_uart_bench_send_ping(void)
 {
 #if CONFIG_EXO_EFR32_BENCH_UART_ENABLE
-    static const uint8_t k_echo[4] = {'E', 'X', 'O', '1'};
     uint8_t wire[64];
     size_t wire_len = 0;
+    static const uint8_t k_tag[3] = { 'E', 'X', 'O' };
     exo_gw_runtime_t *rt = exo_gw_get_runtime();
     int rc = -1;
 
     if (xSemaphoreTake(rt->lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-        rc = efr32_uart_mux_build_ping(&rt->uart_mux, k_echo, sizeof(k_echo), wire, sizeof(wire), &wire_len);
+        rc = efr32_uart_mux_build_ping(&rt->uart_mux, k_tag, sizeof(k_tag), wire, sizeof(wire), &wire_len);
         xSemaphoreGive(rt->lock);
     }
     if ((rc != 0) || (wire_len == 0)) {
         return ESP_FAIL;
     }
-    uart_write_bytes(BSP_EFR32_UART_PORT, (const char *)wire, wire_len);
-    return ESP_OK;
+    return (uart_write_bytes(BSP_EFR32_UART_PORT, wire, wire_len) == (int)wire_len) ? ESP_OK : ESP_FAIL;
 #else
     return ESP_ERR_NOT_SUPPORTED;
 #endif
@@ -99,12 +396,93 @@ esp_err_t exo_uart_bench_send_get_version(void)
     if ((rc != 0) || (wire_len == 0)) {
         return ESP_FAIL;
     }
-    uart_write_bytes(BSP_EFR32_UART_PORT, (const char *)wire, wire_len);
-    return ESP_OK;
+    return (uart_write_bytes(BSP_EFR32_UART_PORT, wire, wire_len) == (int)wire_len) ? ESP_OK : ESP_FAIL;
 #else
     return ESP_ERR_NOT_SUPPORTED;
 #endif
 }
+
+/* ========================= Public USB2 Link Helpers ========================= */
+
+void exo_usb_link_set_rcp_version(const char *ver)
+{
+    if (s_usb_lock == NULL) {
+        return;
+    }
+    if (xSemaphoreTakeRecursive(s_usb_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        usb_host_link_set_rcp_version(&s_usb_link, ver);
+        xSemaphoreGiveRecursive(s_usb_lock);
+    }
+}
+
+void exo_usb_link_publish_sync_vitals(const uint8_t frame[EFR32_SYNC_FRAME_BYTES])
+{
+    if ((s_usb_lock == NULL) || (!s_framed_flag) || (frame == NULL)) {
+        return;
+    }
+    if (xSemaphoreTakeRecursive(s_usb_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
+        (void)usb_host_link_push_relay(&s_usb_link, frame, EFR32_SYNC_FRAME_BYTES);
+        xSemaphoreGiveRecursive(s_usb_lock);
+    }
+}
+
+void exo_usb_link_publish_telemetry_1hz(void)
+{
+    if ((s_usb_lock == NULL) || (!s_framed_flag)) {
+        return;
+    }
+    /* Format snapshot FIRST (acquires/releases rt->lock) so we preserve s_usb_lock -> rt->lock order. */
+    gw_debug_monitor_t mon;
+    if (gw_debug_monitor_read_coherent(&mon, 4u) == 0u) {
+        return;
+    }
+    char buf[USB_LINK_TELEM_MAX];
+    int n = snprintf(
+        buf, sizeof(buf),
+        "{\"t\":%lu,\"k\":\"gw_status\",\"fw\":\"%s\",\"seq\":%lu,\"loop\":%lu,"
+        "\"heap\":%lu,\"min_heap\":%lu,\"rcp\":%u,\"zb\":%u,\"pan\":\"0x%04X\","
+        "\"ch\":%u,\"eth\":%u,\"wifi\":%u,\"ws\":%u,\"efr\":\"0x%04X\","
+        "\"occ\":%u,\"hr\":%.1f,\"rr\":%.1f,\"q\":%u,\"lqi\":%u,\"rssi\":%d,"
+        "\"zcl_rx\":%lu,\"ws_tx\":%lu,\"mil\":%u,\"dtc_a\":%u,\"dtc_l\":%u}",
+        (unsigned long)mon.pub_tick_ms,
+        ESP32_ROUTER_FW_VER_STR,
+        (unsigned long)mon.seq,
+        (unsigned long)mon.loop_seq,
+        (unsigned long)mon.free_heap_bytes,
+        (unsigned long)mon.min_free_heap_bytes,
+        (unsigned)mon.rcp_ready,
+        (unsigned)mon.zb_formed,
+        (unsigned)mon.zb_pan_id,
+        (unsigned)mon.zb_channel,
+        (unsigned)mon.eth_link_up,
+        (unsigned)mon.wifi_link_up,
+        (unsigned)mon.ws_clients,
+        (unsigned)mon.efr32_short_addr,
+        (unsigned)mon.efr32_occupied,
+        (double)mon.hr_bpm_x10 / 10.0,
+        (double)mon.rr_rpm_x10 / 10.0,
+        (unsigned)mon.efr32_quality,
+        (unsigned)mon.efr32_lqi,
+        (int)mon.efr32_rssi_dbm,
+        (unsigned long)mon.zcl_rx_seq,
+        (unsigned long)mon.ws_tx_seq,
+        (unsigned)mon.dtc_mil_on,
+        (unsigned)mon.dtc_active_mask,
+        (unsigned)mon.dtc_latched_mask);
+    if ((n > 0) && ((size_t)n < sizeof(buf))) {
+        if (xSemaphoreTakeRecursive(s_usb_lock, pdMS_TO_TICKS(20)) == pdTRUE) {
+            (void)usb_host_link_push_telemetry(&s_usb_link, buf, (uint16_t)n);
+            xSemaphoreGiveRecursive(s_usb_lock);
+        }
+    }
+}
+
+bool exo_usb_link_is_framed(void)
+{
+    return s_framed_flag;
+}
+
+/* ========================= USB2 Console Commands ========================= */
 
 static int cmd_status(int argc, char **argv)
 {
@@ -112,11 +490,13 @@ static int cmd_status(int argc, char **argv)
     (void)argv;
     exo_gw_runtime_t *rt = exo_gw_get_runtime();
     if (xSemaphoreTake(rt->lock, pdMS_TO_TICKS(100)) == pdTRUE) {
-        printf("fw=%s hw=%s zb_formed=%d pan=0x%04x ch=%u zcl_ok=%lu ep_mask=0x%02x uart_hf=%lu uart_sync=%lu\n",
+        printf("fw=%s hw=%s zb_formed=%u pan=0x%04x ch=%u zcl_ok=%lu ep_mask=0x%02x uart_hf=%lu uart_sync=%lu\n",
                ESP32_ROUTER_FW_VER_STR, ESP32_ROUTER_HW_REV_STR,
-               rt->network_formed ? 1 : 0, (unsigned)rt->pan_id, (unsigned)rt->channel,
+               rt->network_formed ? 1u : 0u,
+               (unsigned)rt->pan_id, (unsigned)rt->channel,
                (unsigned long)rt->zcl.reports_ok, (unsigned)rt->zcl.ep_seen_mask,
-               (unsigned long)rt->uart_mux.hf_frames_ok, (unsigned long)rt->uart_mux.sync_frames_ok);
+               (unsigned long)rt->uart_mux.hf_frames_ok,
+               (unsigned long)rt->uart_mux.sync_frames_ok);
         xSemaphoreGive(rt->lock);
     }
     return 0;
@@ -124,15 +504,11 @@ static int cmd_status(int argc, char **argv)
 
 static int cmd_permit_join(int argc, char **argv)
 {
-    uint8_t sec = 180;
-    if (argc >= 2) {
-        int parsed = atoi(argv[1]);
-        if ((parsed > 0) && (parsed <= 254)) {
-            sec = (uint8_t)parsed;
-        }
-    }
-    esp_err_t err = exo_gw_open_permit_join(sec);
-    printf("permit-join %us -> %s\n", (unsigned)sec, esp_err_to_name(err));
+    int sec = (argc >= 2) ? atoi(argv[1]) : 180;
+    if (sec < 0) sec = 0;
+    if (sec > 254) sec = 254;
+    esp_err_t err = exo_gw_open_permit_join((uint8_t)sec);
+    printf("permit-join %ds -> %s\n", sec, esp_err_to_name(err));
     return (err == ESP_OK) ? 0 : 1;
 }
 
@@ -314,6 +690,50 @@ static int cmd_reboot(int argc, char **argv)
     return 0;
 }
 
+/* Bench-only ZCL loopback injector: exercises zcl_efr32 -> Stream 1 sync_proto -> WS /vitals
+ * without claiming physical RF reception (explicitly invoked by bench operator/test). */
+static int cmd_zcl_sim(int argc, char **argv)
+{
+    if (argc < 6) {
+        printf("Usage: zcl-sim <occ 0|1> <hr_bpm> <rr_rpm> <qual 0..100> <state 0..5> [ias_hex]\n");
+        return 1;
+    }
+    uint8_t occ = (uint8_t)(atoi(argv[1]) != 0 ? 1u : 0u);
+    float hr = (float)atof(argv[2]);
+    float rr = (float)atof(argv[3]);
+    float qual = (float)atof(argv[4]);
+    uint16_t state = (uint16_t)atoi(argv[5]);
+    uint16_t ias = (argc >= 7) ? (uint16_t)strtoul(argv[6], NULL, 0) : 0u;
+    uint32_t now_ms = exo_gw_now_ms();
+
+    exo_gw_runtime_t *rt = exo_gw_get_runtime();
+    if (xSemaphoreTake(rt->lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+        (void)zcl_efr32_on_report_attr(&rt->zcl, 0xFFFEu, ZCL_EFR32_EP_OCCUPANCY_HR,
+                                       ZCL_EFR32_CLUSTER_OCCUPANCY, ZCL_EFR32_ATTR_OCCUPANCY,
+                                       &occ, 1u, 250u, -38, now_ms);
+        (void)zcl_efr32_on_report_attr(&rt->zcl, 0xFFFEu, ZCL_EFR32_EP_OCCUPANCY_HR,
+                                       ZCL_EFR32_CLUSTER_ANALOG_IN, ZCL_EFR32_ATTR_PRESENT_VALUE,
+                                       (const uint8_t *)&hr, 4u, 250u, -38, now_ms);
+        (void)zcl_efr32_on_report_attr(&rt->zcl, 0xFFFEu, ZCL_EFR32_EP_RESPIRATION,
+                                       ZCL_EFR32_CLUSTER_ANALOG_IN, ZCL_EFR32_ATTR_PRESENT_VALUE,
+                                       (const uint8_t *)&rr, 4u, 250u, -38, now_ms);
+        (void)zcl_efr32_on_report_attr(&rt->zcl, 0xFFFEu, ZCL_EFR32_EP_SIGNAL_QUALITY,
+                                       ZCL_EFR32_CLUSTER_ANALOG_IN, ZCL_EFR32_ATTR_PRESENT_VALUE,
+                                       (const uint8_t *)&qual, 4u, 250u, -38, now_ms);
+        (void)zcl_efr32_on_report_attr(&rt->zcl, 0xFFFEu, ZCL_EFR32_EP_SLEEP_STATE,
+                                       ZCL_EFR32_CLUSTER_MULTISTATE, ZCL_EFR32_ATTR_PRESENT_VALUE,
+                                       (const uint8_t *)&state, 2u, 250u, -38, now_ms);
+        (void)zcl_efr32_on_ias_zone_notif(&rt->zcl, 0xFFFEu, ZCL_EFR32_EP_SAFETY_IAS,
+                                          ias, 250u, -38, now_ms);
+        rt->last_efr32_short = 0xFFFEu;
+        xSemaphoreGive(rt->lock);
+    }
+    exo_gw_publish_current_vitals();
+    printf("zcl-sim -> ESP_OK (occ=%u hr=%.1f rr=%.1f q=%.0f state=%u ias=0x%04x)\n",
+           (unsigned)occ, hr, rr, qual, (unsigned)state, (unsigned)ias);
+    return 0;
+}
+
 static void register_console_commands(void)
 {
     const esp_console_cmd_t cmds[] = {
@@ -335,9 +755,34 @@ static void register_console_commands(void)
         { .command = "test-report",  .help = "Print 7-gate EFR32 test JSON verdict",  .func = &cmd_test_report },
         { .command = "efr-ping",     .help = "Send host_frame PING over J4 UART0",    .func = &cmd_efr_ping },
         { .command = "efr-version",  .help = "Send host_frame GET_VERSION on UART0",  .func = &cmd_efr_version },
+        { .command = "zcl-sim",      .help = "Bench loopback ZCL vitals injection",   .func = &cmd_zcl_sim },
     };
     for (size_t i = 0; i < (sizeof(cmds) / sizeof(cmds[0])); i++) {
         ESP_ERROR_CHECK(esp_console_cmd_register(&cmds[i]));
+    }
+}
+
+static void usb2_link_task(void *arg)
+{
+    (void)arg;
+    uint8_t rx_buf[128];
+
+    usb_write_raw_str("\r\nEXO-ELEC ESP32_Router USB2 ready (ASCII CLI + auto host_frame v1)\r\nexo-gw> ");
+
+    while (1) {
+        int n = usb_serial_jtag_read_bytes(rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(10));
+        uint32_t now_ms = exo_gw_now_ms();
+
+        if (xSemaphoreTakeRecursive(s_usb_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+            for (int i = 0; i < n; i++) {
+                usb_host_link_feed_byte(&s_usb_link, rx_buf[i], now_ms);
+            }
+            (void)usb_host_link_tick(&s_usb_link, now_ms);
+            if (s_framed_flag) {
+                (void)usb_host_link_poll_tx(&s_usb_link, 512u);
+            }
+            xSemaphoreGiveRecursive(s_usb_lock);
+        }
     }
 }
 
@@ -366,14 +811,33 @@ esp_err_t exo_uart_bench_start(void)
              (unsigned long)BSP_EFR32_UART_BAUD);
 #endif
 
-    esp_console_repl_t *repl = NULL;
-    esp_console_repl_config_t repl_cfg = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
-    repl_cfg.prompt = "exo-gw> ";
-    repl_cfg.task_stack_size = 6144;
-    esp_console_dev_usb_serial_jtag_config_t usb_cfg = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
-    if (esp_console_new_repl_usb_serial_jtag(&usb_cfg, &repl_cfg, &repl) == ESP_OK) {
-        register_console_commands();
-        ESP_ERROR_CHECK(esp_console_start_repl(repl));
-    }
+    esp_console_config_t console_cfg = ESP_CONSOLE_CONFIG_DEFAULT();
+    console_cfg.max_cmdline_length = 160;
+    console_cfg.max_cmdline_args = 12;
+    ESP_ERROR_CHECK(esp_console_init(&console_cfg));
+    ESP_ERROR_CHECK(esp_console_register_help_command());
+    register_console_commands();
+
+    usb_serial_jtag_driver_config_t jtag_cfg = {
+        .rx_buffer_size = 2048,
+        .tx_buffer_size = 2048,
+    };
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&jtag_cfg));
+
+    s_usb_lock = xSemaphoreCreateRecursiveMutex();
+    ESP_ERROR_CHECK(s_usb_lock != NULL ? ESP_OK : ESP_ERR_NO_MEM);
+
+    usb_host_link_cb_t link_cb = {
+        .write_fn = usb_link_write_cb,
+        .on_mode_change = usb_link_mode_cb_impl,
+        .on_ascii_byte = usb_link_ascii_cb_impl,
+        .on_cli_rx = usb_link_cli_rx_cb_impl,
+        .on_ctrl_cmd = usb_link_ctrl_cb_impl,
+        .on_post_tx = usb_link_post_tx_cb_impl,
+        .user = NULL,
+    };
+    usb_host_link_init(&s_usb_link, &link_cb);
+
+    xTaskCreate(usb2_link_task, "usb2_host_link", 8192, NULL, 4, NULL);
     return ESP_OK;
 }

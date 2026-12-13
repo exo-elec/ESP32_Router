@@ -14,6 +14,7 @@ SRCS = [
     '00_common/host_frame.c',
     '10_phy/bsp_s3h2_v12.c',
     '20_datalink/efr32_uart_mux.c',
+    '20_datalink/usb_host_link.c',
     '30_network/zcl_efr32.c',
     '60_presentation/ws_json_codec.c',
     '70_application/75_core/efr32_test_harness.c',

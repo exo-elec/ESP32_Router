@@ -2,6 +2,15 @@
 
 All notable EXO-ELEC changes on branch `dev/S3H2` (forked from `espressif/esp-thread-br` `main` @ `14fee1d`) are documented here.
 
+## [0.3.0] - 2026-12-13
+
+### Added
+- **Multiplexed USB2 `host_frame` v1 Protocol (`20_datalink/usb_host_link.{h,c}` + `exo_uart_bench.c`):**
+  - Reuses byte-identical `00_common/host_frame.{h,c}` (`0xA5 0x5A`, IEEE CRC-32, Streams `1..5`) with automatic zero-breakage dual-mode coexistence (boots in clean ASCII `exo-gw>` console without escape-sequence noise; auto-engages binary framed mode upon first valid CRC-32 frame from `ESP32_HOST`).
+  - Redirects `esp_log_set_vprintf()` to Stream 5 (`HOST_STREAM_LOG`, drop-oldest ring) while framed, emits live 32 B `sync_proto` v2 Zigbee vitals on Stream 1 (`HOST_STREAM_RELAY`), 1 Hz Router + Zigbee status JSON on Stream 3 (`HOST_STREAM_TELEMETRY`), and binary TLV RPC (`0x01..0x03`, `0x10..0x1F`) on Stream 4 (`HOST_STREAM_CONTROL`).
+  - Added bench loopback `zcl-sim` CLI command for end-to-end Zigbee → Stream 1 `sync_proto` → WebSocket `/vitals` verification.
+- **`EFR32_Flutter` WebSocket Control Parity (`60_presentation/ws_json_codec.c`):** Added `hub_cmd.ack` handling for all `HomeControllerService` & `ActivitySessionService` prefixes (`room.*`, `hub.*`, `home.*`, `automation.*`, `device.*`, `hvac.*`, `activity.*`) plus `target` device fallback on `ir.tx`.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

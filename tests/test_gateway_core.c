@@ -23,6 +23,7 @@
 #include "00_common/sync_proto.h"
 #include "10_phy/bsp_s3h2_v12.h"
 #include "20_datalink/efr32_uart_mux.h"
+#include "20_datalink/usb_host_link.h"
 #include "30_network/zcl_efr32.h"
 #include "60_presentation/ws_json_codec.h"
 #include "70_application/75_core/efr32_test_harness.h"
@@ -869,6 +870,173 @@ static int test_dtc_debug_and_persist(void)
     return 0;
 }
 
+typedef struct {
+    uint8_t  tx_buf[4096];
+    size_t   tx_len;
+    uint32_t ascii_count;
+    uint32_t mode_on_count;
+    uint32_t mode_off_count;
+    uint32_t cli_rx_count;
+    uint8_t  last_post_action;
+} usb_test_sink_t;
+
+static size_t usb_test_write(const uint8_t *data, size_t len, void *user)
+{
+    usb_test_sink_t *s = (usb_test_sink_t *)user;
+    size_t space = sizeof(s->tx_buf) - s->tx_len;
+    size_t take = (len < space) ? len : space;
+
+    if (take > 0u) {
+        memcpy(&s->tx_buf[s->tx_len], data, take);
+        s->tx_len += take;
+    }
+    return take;
+}
+
+static void usb_test_mode(uint8_t framed, void *user)
+{
+    usb_test_sink_t *s = (usb_test_sink_t *)user;
+    if (framed != 0u) {
+        s->mode_on_count++;
+    } else {
+        s->mode_off_count++;
+    }
+}
+
+static void usb_test_ascii(uint8_t byte, void *user)
+{
+    usb_test_sink_t *s = (usb_test_sink_t *)user;
+    (void)byte;
+    s->ascii_count++;
+}
+
+static void usb_test_cli(const uint8_t *data, uint16_t len, void *user)
+{
+    usb_test_sink_t *s = (usb_test_sink_t *)user;
+    (void)data;
+    (void)len;
+    s->cli_rx_count++;
+}
+
+static void usb_test_post(uint8_t action, void *user)
+{
+    usb_test_sink_t *s = (usb_test_sink_t *)user;
+    s->last_post_action = action;
+}
+
+static int test_usb_host_link_and_flutter_cmds(void)
+{
+    usb_host_link_t link;
+    usb_host_link_cb_t cb;
+    usb_test_sink_t sink;
+    uint8_t req_pay[32];
+    uint16_t req_len = 0u;
+    uint8_t wire[128];
+    size_t wire_len = 0u;
+    host_frame_decoder_t rx_dec;
+    uint8_t rx_pay[1024];
+    host_frame_t rf;
+    host_ctrl_reply_t rep;
+    uint8_t streams_seen[8];
+    size_t streams_n = 0u;
+    size_t i = 0u;
+    uint8_t sync32[EFR32_SYNC_FRAME_BYTES];
+    ws_codec_state_t ws;
+    char ws_out[256];
+    static const uint8_t k_ping[3] = { 'E', 'X', 'O' };
+
+    memset(&sink, 0, sizeof(sink));
+    memset(&cb, 0, sizeof(cb));
+    cb.write_fn = usb_test_write;
+    cb.on_mode_change = usb_test_mode;
+    cb.on_ascii_byte = usb_test_ascii;
+    cb.on_cli_rx = usb_test_cli;
+    cb.on_post_tx = usb_test_post;
+    cb.user = &sink;
+
+    usb_host_link_init(&link, &cb);
+    usb_host_link_set_rcp_version(&link, "ot_rcp-h2-test");
+    CHECK(link.framed_active == 0u);
+
+    /* Plain ASCII passes cleanly before framed activation */
+    usb_host_link_feed_byte(&link, (uint8_t)'h', 10UL);
+    usb_host_link_feed_byte(&link, (uint8_t)'i', 11UL);
+    CHECK(sink.ascii_count == 2UL);
+    CHECK(link.framed_active == 0u);
+
+    /* First valid 0xA55A PING engages framed mode and echoes body */
+    CHECK(host_ctrl_encode_req(req_pay, sizeof(req_pay), HOST_CTRL_CMD_PING, 7u, k_ping, 3u, &req_len) == 0);
+    CHECK(host_frame_encode(wire, sizeof(wire), HOST_STREAM_CONTROL, 0u, req_pay, req_len, &wire_len) == 0);
+    for (i = 0u; i < wire_len; i++) {
+        usb_host_link_feed_byte(&link, wire[i], 20UL);
+    }
+    CHECK(link.framed_active == 1u);
+    CHECK(sink.mode_on_count == 1UL);
+    CHECK(usb_host_link_poll_tx(&link, 512u) > 0u);
+
+    host_frame_decoder_init(&rx_dec, rx_pay, (uint16_t)sizeof(rx_pay));
+    for (i = 0u; i < sink.tx_len; i++) {
+        if (host_frame_decoder_feed(&rx_dec, sink.tx_buf[i], &rf) == 1) {
+            CHECK(rf.stream == HOST_STREAM_CONTROL);
+            CHECK(host_ctrl_decode_reply(rf.payload, rf.len, &rep) == 0);
+            CHECK((rep.cmd & ~HOST_CTRL_REPLY_FLAG) == HOST_CTRL_CMD_PING);
+            CHECK(rep.req_id == 7u);
+            CHECK(rep.status == HOST_CTRL_STATUS_OK);
+            CHECK((rep.body_len == 3u) && (memcmp(rep.body, k_ping, 3u) == 0));
+        }
+    }
+
+    /* Strict TX priority: push Log, Telemetry, Relay, then GET_VERSION Control -> Control must drain first */
+    sink.tx_len = 0u;
+    memset(sync32, 0x55, sizeof(sync32));
+    CHECK(usb_host_link_push_log(&link, "boot log", 8u) == 1u);
+    CHECK(usb_host_link_push_telemetry(&link, "{\"k\":\"gw_status\"}", 17u) == 1u);
+    for (i = 0u; i < (USB_LINK_RELAY_DEPTH + 2u); i++) {
+        CHECK(usb_host_link_push_relay(&link, sync32, (uint16_t)sizeof(sync32)) == 1u);
+    }
+    CHECK(link.tx_drops_relay == 2UL);
+
+    CHECK(host_ctrl_encode_req(req_pay, sizeof(req_pay), HOST_CTRL_CMD_GET_VERSION, 8u, NULL, 0u, &req_len) == 0);
+    CHECK(host_frame_encode(wire, sizeof(wire), HOST_STREAM_CONTROL, 1u, req_pay, req_len, &wire_len) == 0);
+    for (i = 0u; i < wire_len; i++) {
+        usb_host_link_feed_byte(&link, wire[i], 30UL);
+    }
+    while (usb_host_link_poll_tx(&link, 256u) > 0u) {
+    }
+    host_frame_decoder_reset(&rx_dec);
+    for (i = 0u; i < sink.tx_len; i++) {
+        if (host_frame_decoder_feed(&rx_dec, sink.tx_buf[i], &rf) == 1) {
+            if (streams_n < sizeof(streams_seen)) {
+                streams_seen[streams_n++] = rf.stream;
+            }
+        }
+    }
+    CHECK(streams_n >= 4u);
+    CHECK(streams_seen[0] == HOST_STREAM_CONTROL);
+    CHECK(streams_seen[1] == HOST_STREAM_RELAY);
+
+    /* EXIT_FRAMED transmits OK reply first, then restores ASCII mode */
+    sink.tx_len = 0u;
+    CHECK(host_ctrl_encode_req(req_pay, sizeof(req_pay), USB_CTRL_CMD_EXIT_FRAMED, 9u, NULL, 0u, &req_len) == 0);
+    CHECK(host_frame_encode(wire, sizeof(wire), HOST_STREAM_CONTROL, 2u, req_pay, req_len, &wire_len) == 0);
+    for (i = 0u; i < wire_len; i++) {
+        usb_host_link_feed_byte(&link, wire[i], 40UL);
+    }
+    CHECK(link.framed_active == 1u); /* still framed until reply finishes TX */
+    CHECK(usb_host_link_poll_tx(&link, 512u) > 0u);
+    CHECK(link.framed_active == 0u);
+    CHECK(sink.mode_off_count == 1UL);
+
+    /* EFR32_Flutter extended HomeControllerService command parity */
+    ws_codec_init(&ws);
+    CHECK(ws_codec_handle_client_json(&ws, "{\"cmd\":\"room.add\",\"device_id\":\"r1\"}", 35u, ws_out, sizeof(ws_out)) > 0u);
+    CHECK(strstr(ws_out, "\"hub_cmd.ack\"") != NULL);
+    CHECK(ws_codec_handle_client_json(&ws, "{\"cmd\":\"ir.tx\",\"target\":\"ac_bed\"}", 33u, ws_out, sizeof(ws_out)) > 0u);
+    CHECK(strstr(ws_out, "\"ac_bed\"") != NULL);
+
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if ((argc == 3) && (strcmp(argv[1], "--verify-sync-golden") == 0)) {
@@ -889,7 +1057,8 @@ int main(int argc, char **argv)
     CHECK(test_zcl_and_fail_closed() == 0);
     CHECK(test_ws_json_and_hil_harness() == 0);
     CHECK(test_dtc_debug_and_persist() == 0);
+    CHECK(test_usb_host_link_and_flutter_cmds() == 0);
 
-    printf("PASS: test_gateway_core (BSP V1.2, UART mux, ZCL EP1-6 fail-closed, WS JSON, 7-gate HIL, DTC/Persist/Debug)\n");
+    printf("PASS: test_gateway_core (BSP V1.2, UART mux, ZCL EP1-6 fail-closed, WS JSON, 7-gate HIL, DTC/Persist/Debug, USB host_frame)\n");
     return 0;
 }

@@ -42,3 +42,17 @@
   - Live `esp32_host health --sync-time`: `8/9 PASS` (`WARN` only on unattached RJ45/Wi-Fi), `free_heap=201,956 B`, `LOOP_TICK=80 us` (`max 91 us`), `NVS_COMMIT=1839 us`, `MIL=off`, `0` DTCs.
   - Live clean-reboot persistence test (`esp32_host reboot` → `info` + `diag`): verified `boot_count` incremented `1 → 2`, `total_uptime_s=61`, `last_utc_s=1797157740` persisted in A/B NVS, `reset_reason=SW`, `mil_on=false`, `0` false dirty-power DTCs.
   - Live JSONL session recording verified (`record --tag live_v020 --count 2` → 3 valid rows).
+
+## 2026-12-13 — Cross-Ecosystem Research, Multiplexed USB2 `host_frame` v1 Protocol & `ESP32_HOST` Upgrade (`v0.3.0`)
+
+- **Cross-repo protocol audit:** Surveyed `IWR6843_RADAR`/`IWR6843_BLT`/`IWR6843_HOST`, `C2000_RADAR`/`C2000_HOST`, and `EFR32_Zigbee`/`EFR32_HOST`/`EFR32_Flutter` to unify USB2 framing, single-owner priority TX, lossless raw logging, and Flutter WebSocket control parity.
+- **USB2 `host_frame` v1 Multiplexer (`20_datalink/usb_host_link.{h,c}` + `exo_uart_bench.c`):**
+  - Kept `00_common/{host_frame,sync_proto}.{h,c}` **6/6 byte-identical** with `EFR32_Zigbee`.
+  - Replaced blocking `esp_console` REPL on USB-Serial-JTAG with direct dual-mode `usb2_link_task` (boots in clean ASCII `exo-gw>` mode without escape noise; auto-switches to CRC-32 `host_frame` v1 Streams `1..5` on first valid frame, hooking `esp_log_set_vprintf()` to Stream 5 drop-oldest ring and serving Stream 1 32 B `sync_proto` Zigbee vitals, Stream 2 CLI, Stream 3 1 Hz status JSON, and Stream 4 TLVs `0x01..0x03`, `0x10..0x1F`).
+  - Expanded `60_presentation/ws_json_codec.c` `hub_cmd.ack` coverage across all `EFR32_Flutter` `HomeControllerService` & `ActivitySessionService` command prefixes (`ir.*`, `plug.*`, `room.*`, `hub.*`, `home.*`, `automation.*`, `device.*`, `hvac.*`, `activity.*`).
+- **Verification & Live `COM12` Proof (`v0.3.0` flashed without erase over `v0.2.0`):**
+  - `python3 tools/run_checks.py`: **ALL PASSED (`24/24` mutants killed, `0` survivors)**.
+  - `idf.py build` (`v0.3.0`): `exo_zigbee_gateway.bin` = `0x129b90` B (`1,219,472` B, **53% free** — smaller than `v0.2.0`!).
+  - Live `ESP32_HOST` `health --sync-time`: `framed=True`, `frames_ok=16`, `crc_err=0`, `seq_gaps=0`, **`boot=#3 upgrades=1`** (proved live A/B NVS `0.2.0 -> 0.3.0` upgrade tracking!), live `ESP32-H2` RCP string returned via `0x02 GET_VERSION`.
+  - Live `zcl-sim 1 64.5 14.0 92 3 --ias 0x0001` bench loopback: verified bit-exact parity between Stream 1 32 B `sync_proto` v2 (`0xCA 0x5E`, CRC-16) and `0x1B GET_ZCL` `EFR32_Flutter` JSON.
+  - Live `monitor`, lossless `record`, offline `replay` (`2334` raw bytes, `5` frames, `0` CRC errors, `0` seq gaps), and binary `0x19 CLEAN_REBOOT` (`boot_count: 3 -> 4`, `reset_reason="SW"`, `0` DTCs) all passed on hardware.

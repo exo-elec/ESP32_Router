@@ -58,11 +58,22 @@ Matches `EFR32_Flutter/lib/services/zigbee_vitals_service.dart`, `lib/models/vit
 - **Client → Gateway Control Commands (bidirectional JSON):**
   - `{"cmd":"flash_zone.push","room_id":"...","seq":1,"zones":[...]}` → validates `room_id` non-empty and `<= 12` zones, stores/forwards over bench UART Stream 2 (`FLASH ZONE ...`) when wired, replies `{"type":"flash_zone.ack","ok":true,"room_id":"...","zone_count":N,"seq":1}`.
   - `{"cmd":"flash_zone.pull","room_id":"..."}` → replies `{"type":"flash_zone.state","room_id":"...","preset_id":0,"width_cm":400,"depth_cm":500,"mount_x_cm":0,"room_flags":0,"zones":[...]}`.
-  - `{"cmd":"ir.<action>","device_id":"..."}` / `{"cmd":"plug.<action>","device_id":"..."}` → logs/dispatches command, replies `{"type":"hub_cmd.ack","ok":true,"cmd":"...","device_id":"..."}`.
+  - `{"cmd":"ir.<action>","device_id":"..."|"target":"..."}`, `{"cmd":"plug.<action>","device_id":"..."}`, and `room.*` / `hub.*` / `home.*` / `automation.*` / `device.*` / `hvac.*` / `activity.*` → replies `{"type":"hub_cmd.ack","ok":true,"cmd":"...","device_id":"..."}`.
 
 ---
 
-## 3. Optional Wired J4 Bench Bridge (`EFR32` ↔ `ESP32-S3` UART0 `GPIO43/44`)
+## 3. USB2 Multiplexed Host Protocol (`ESP32_Router` ↔ `ESP32_HOST`) & J4 HIL Bridge
+
+### 3.1 USB2 Dual-Mode Protocol (`20_datalink/usb_host_link.{h,c}`)
+Reuses canonical byte-identical `00_common/host_frame.{h,c}` (`0xA5 0x5A`, version `1`, IEEE CRC-32, Streams `1..5`) over ESP32-S3 native `USB-Serial-JTAG` (`USB2`):
+- **Auto-Detect Zero-Breakage Coexistence:** Boots in clean human-readable ASCII `exo-gw>` console mode (zero escape-sequence noise). Upon receiving any valid CRC-32 `0xA5 0x5A` frame (e.g., `0x01 PING` from `ESP32_HOST`), automatically engages Framed Mode, redirects `esp_log_set_vprintf()` to Stream 5 (`HOST_STREAM_LOG`, drop-oldest), and enforces strict non-blocking TX priority:
+  1. **Stream 4 (`CONTROL`):** Binary TLV RPC — shared `0x01 PING`, `0x02 GET_VERSION` (`esp32_fw\0rcp_h2_fw\0wire_ver|board_id|fw_packed`), `0x03 SET_RELAY_MASK`, plus Router TLVs `0x10 GET_INFO`, `0x11 GET_DIAG`, `0x12 CLEAR_DTC`, `0x13 GET_DEBUG`, `0x14 SYNC_UTC`, `0x15 PERMIT_JOIN`, `0x16 TEST_START`, `0x17 TEST_REPORT`, `0x18 WIFI_CONNECT`, `0x19 CLEAN_REBOOT` (post-TX atomic reboot), `0x1A GET_NET`, `0x1B GET_ZCL`, `0x1F EXIT_FRAMED` (post-TX restore to ASCII CLI).
+  2. **Stream 2 (`CLI`):** CRC-protected bidirectional `exo-gw>` CLI tunnel.
+  3. **Stream 1 (`RELAY`, drop-oldest):** Live 32-byte `sync_proto` v2 (`0xCA 0x5E`) vitals frames synthesized from Zigbee ZCL EP1–EP6 updates.
+  4. **Stream 3 (`TELEMETRY`, latest-wins):** 1 Hz compact JSON status (`gw_debug_monitor_t` + Zigbee PAN/ch/nodes/LQI/RSSI + EFR32 vitals + Eth/Wi-Fi + heap + DTC MIL/masks).
+  5. **Stream 5 (`LOG`, drop-oldest):** Redirected ESP-IDF log lines (never interleaves with binary frames or blocks tasks).
+
+### 3.2 Optional Wired J4 Bench Bridge (`EFR32` ↔ `ESP32-S3` UART0 `GPIO43/44`)
 
 When wired per [`docs/hardware/PINS.md`](../hardware/PINS.md) Section 5 (`460800 8N1`), the gateway runs both canonical `EFR32_Zigbee` streaming decoders side by side (zero modification to `EFR32_Zigbee`):
 - **`00_common/sync_proto.{h,c}` (`0xCA 0x5E`, 32 B, CRC-16/CCITT-FALSE):** Ingests `0x01 VITALS`, `0x02 EPOCH30`, and `0x04 ZIGBEE_STAT` frames directly from `EFR32` VCOM, verifying `EFR32`'s reported PAN ID / channel / join flag against the ESP32 Zigbee Coordinator's live view!

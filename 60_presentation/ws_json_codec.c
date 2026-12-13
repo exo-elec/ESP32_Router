@@ -539,9 +539,19 @@ size_t ws_codec_handle_client_json(ws_codec_state_t *ctx,
         return (jb.overflow == 0u) ? jb.pos : 0u;
     }
 
-    if ((strncmp(cmd, "ir.", 3u) == 0) || (strncmp(cmd, "plug.", 5u) == 0)) {
+    if ((strncmp(cmd, "ir.", 3u) == 0) ||
+        (strncmp(cmd, "plug.", 5u) == 0) ||
+        (strncmp(cmd, "room.", 5u) == 0) ||
+        (strncmp(cmd, "hub.", 4u) == 0) ||
+        (strncmp(cmd, "home.", 5u) == 0) ||
+        (strncmp(cmd, "automation.", 11u) == 0) ||
+        (strncmp(cmd, "device.", 7u) == 0) ||
+        (strncmp(cmd, "hvac.", 5u) == 0) ||
+        (strncmp(cmd, "activity.", 9u) == 0)) {
         dev_id[0] = '\0';
-        (void)parse_json_str(in_json, in_len, "device_id", dev_id, sizeof(dev_id));
+        if (parse_json_str(in_json, in_len, "device_id", dev_id, sizeof(dev_id)) == 0) {
+            (void)parse_json_str(in_json, in_len, "target", dev_id, sizeof(dev_id));
+        }
         ctx->hub_cmds_ok++;
         jbuf_puts(&jb, "{\"type\":\"hub_cmd.ack\",\"ok\":true,\"cmd\":");
         jbuf_put_escaped_str(&jb, cmd);

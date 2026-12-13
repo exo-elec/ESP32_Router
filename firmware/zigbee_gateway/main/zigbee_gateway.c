@@ -29,6 +29,9 @@
 #if CONFIG_AUTO_UPDATE_RCP
 #include "zigbee_rcp.h"
 #endif
+#if CONFIG_OPENTHREAD_SPINEL_ONLY
+#include "esp_radio_spinel.h"
+#endif
 
 #include "esp_zigbee.h"
 #include "ezbee/zha.h"
@@ -61,17 +64,24 @@ uint32_t exo_gw_now_ms(void)
 
 void exo_gw_publish_current_vitals(void)
 {
+    static uint8_t s_sync_seq = 0;
     char json_buf[640];
+    uint8_t sync_frame[EFR32_SYNC_FRAME_BYTES];
     size_t len = 0;
+    bool have_sync = false;
     zcl_efr32_snapshot_t snap;
     int64_t t0 = esp_timer_get_time();
 
     if (xSemaphoreTake(s_rt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
         zcl_efr32_snapshot(&s_rt.zcl, &snap);
         len = ws_codec_format_vitals_json(&s_rt.ws_codec, &snap, json_buf, sizeof(json_buf));
+        have_sync = (zcl_efr32_pack_sync_frame(&snap, s_sync_seq++, sync_frame) == 0);
         xSemaphoreGive(s_rt.lock);
     }
     gw_prof_record_us(GW_PROF_SLOT_WS_FORMAT, (uint32_t)(esp_timer_get_time() - t0));
+    if (have_sync) {
+        exo_usb_link_publish_sync_vitals(sync_frame);
+    }
     if (len > 0) {
         int64_t t1 = esp_timer_get_time();
         exo_ws_server_broadcast_text(json_buf, len);
@@ -249,6 +259,7 @@ static void stale_check_timer_cb(void *arg)
         ESP_LOGW(TAG, "EFR32 link stale (>65 s): broadcasting fail-closed UNKNOWN snapshot");
         exo_gw_publish_current_vitals();
     }
+    exo_usb_link_publish_telemetry_1hz();
     gw_prof_record_us(GW_PROF_SLOT_LOOP_TICK, (uint32_t)(esp_timer_get_time() - t0));
 }
 
@@ -738,6 +749,14 @@ static void esp_zigbee_stack_main_task(void *pvParameters)
 
     ESP_ERROR_CHECK(exo_init_netif_async());
     ESP_ERROR_CHECK(exo_uart_bench_start());
+#if CONFIG_OPENTHREAD_SPINEL_ONLY
+    {
+        char rcp_ver[80] = {0};
+        if (esp_radio_spinel_rcp_version_get(rcp_ver, ESP_RADIO_SPINEL_ZIGBEE) == ESP_OK) {
+            exo_usb_link_set_rcp_version(rcp_ver);
+        }
+    }
+#endif
 
     ezb_aps_secur_enable_distributed_security(false);
     ESP_ERROR_CHECK(ezb_bdb_set_primary_channel_set(ESP_ZIGBEE_PRIMARY_CHANNEL_MASK));

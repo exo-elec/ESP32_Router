@@ -14,6 +14,7 @@ SRCS = [
     '00_common/host_frame.c',
     '10_phy/bsp_s3h2_v12.c',
     '20_datalink/efr32_uart_mux.c',
+    '20_datalink/usb_host_link.c',
     '30_network/zcl_efr32.c',
     '60_presentation/ws_json_codec.c',
     '70_application/75_core/efr32_test_harness.c',
@@ -63,6 +64,14 @@ MUTANTS = [
      'return (rec->crc32 == expected) ? 1u : 0u;', 'return 1u; (void)expected;'),
     ('persist_disable_dirty_power_loss', '00_common/persist_store.c',
      'if (gw_dtc_raise(st->diag.dtc_words, GW_DTC_DIRTY_POWER_LOSS,', 'if (0 && gw_dtc_raise(st->diag.dtc_words, GW_DTC_DIRTY_POWER_LOSS,'),
+    ('usblink_skip_framed_activation', '20_datalink/usb_host_link.c',
+     'ctx->framed_active = 1u;', '/* mutant */'),
+    ('usblink_disable_exit_framed', '20_datalink/usb_host_link.c',
+     'if (post == USB_LINK_POST_EXIT_FRAMED)', 'if (0)'),
+    ('usblink_disable_relay_drop_oldest', '20_datalink/usb_host_link.c',
+     'ctx->tx_drops_relay++;', '/* mutant */'),
+    ('ws_disable_room_cmd_ack', '60_presentation/ws_json_codec.c',
+     '(strncmp(cmd, "room.", 5u) == 0) ||', ''),
 ]
 
 

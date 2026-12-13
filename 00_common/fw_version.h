@@ -17,9 +17,9 @@
 #define EXO_S3H2_FW_VERSION_H
 
 #define ESP32_ROUTER_FW_VER_MAJOR      0u
-#define ESP32_ROUTER_FW_VER_MINOR      2u
+#define ESP32_ROUTER_FW_VER_MINOR      3u
 #define ESP32_ROUTER_FW_VER_PATCH      0u
-#define ESP32_ROUTER_FW_VER_STR        "0.2.0"
+#define ESP32_ROUTER_FW_VER_STR        "0.3.0"
 
 /* Packed 16-bit semantic version (exact C2000_RADAR layout: [15:12]=maj, [11:6]=min, [5:0]=patch). */
 #define ESP32_ROUTER_FW_VER_PACKED \

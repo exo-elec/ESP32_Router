@@ -20,7 +20,7 @@
 
 ------
 
-> **Status (`v0.2.0`):** Verified locally with `python3 tools/run_checks.py` (`20/20` mutants killed), ESP-IDF `v5.5.5` cross-compilation (`esp_ot_rcp`, `zigbee_gateway`, `thread_br`), and physical V1.2 board USB2 (`COM12`) dual-chip bring-up (`ESP32-S3` + auto-flashed `ESP32-H2` + `W5500` Sub-Ethernet + live Zigbee 3.0 Coordinator). Branch `main` remains untouched at upstream `espressif/esp-thread-br` (`14fee1d`). Companion host debug tool: [ESP32_HOST](https://github.com/exo-elec/ESP32_HOST) (`dev/S3H2`).
+> **Status (`v0.3.0`):** Verified locally with `python3 tools/run_checks.py` (`24/24` mutants killed), ESP-IDF `v5.5.5` cross-compilation (`esp_ot_rcp`, `zigbee_gateway`, `thread_br`), and physical V1.2 board USB2 (`COM12`) dual-chip bring-up over multiplexed `host_frame` v1 (`ESP32-S3` + auto-flashed `ESP32-H2` + `W5500` Sub-Ethernet + live Zigbee 3.0 Coordinator + A/B NVS upgrade & clean-reboot persistence). Branch `main` remains untouched at upstream `espressif/esp-thread-br` (`14fee1d`). Companion host debug tool: [ESP32_HOST](https://github.com/exo-elec/ESP32_HOST) (`dev/S3H2`).
 
 <a id="hardware"></a>
 
@@ -36,9 +36,9 @@
 
 Includes flow strictly upward (`tools/check_layers.py`), strict C89 zero-heap (`tools/check_c89.py`), zero vendor SDK leakage inside the portable stack:
 
-- `00_common/` — `board_pins.h` (V1.2 schematic pins), `fw_version.h` (`0.2.0` packed version + hex-BCD build stamp), `dtc.{h,c}` (14-slot SAE J1939-style persistent fault memory), `debug_monitor.{h,c}` (sequence-locked runtime monitor + 8-slot profiler), `persist_store.{h,c}` (CRC-32 + `0x5A5A`/`0xA5A5` A/B Identity/Lifecycle/Diagnostics/Config engine), and byte-identical `EFR32_Zigbee` codecs `sync_proto.{h,c}` (`0xCA 0x5E`) & `host_frame.{h,c}` (`0xA5 0x5A`)
+- `00_common/` — `board_pins.h` (V1.2 schematic pins), `fw_version.h` (`0.3.0` packed version + hex-BCD build stamp), `dtc.{h,c}` (14-slot SAE J1939-style persistent fault memory), `debug_monitor.{h,c}` (sequence-locked runtime monitor + 8-slot profiler), `persist_store.{h,c}` (CRC-32 + `0x5A5A`/`0xA5A5` A/B Identity/Lifecycle/Diagnostics/Config engine), and byte-identical `EFR32_Zigbee` codecs `sync_proto.{h,c}` (`0xCA 0x5E`) & `host_frame.{h,c}` (`0xA5 0x5A`)
 - `10_phy/` — `bsp_s3h2_v12.{h,c}` (V1.2 BSP descriptor, 4 MB flash/PSRAM, W5500 SPI2, strapping & GPIO collision checks)
-- `20_datalink/` — `efr32_uart_mux.{h,c}` (optional J4 `UART0` `GPIO43/44` dual `sync_proto` + `host_frame` demux & `PING`/`GET_VERSION` probes)
+- `20_datalink/` — `usb_host_link.{h,c}` (USB2 auto-detect ASCII + `host_frame` v1 Streams `1..5` strict-priority multiplexer) & `efr32_uart_mux.{h,c}` (optional J4 `UART0` `GPIO43/44` dual `sync_proto` + `host_frame` demux)
 - `30_network/` — `zcl_efr32.{h,c}` (Zigbee 3.0 ZCL `EP1..EP6` + IAS Zone `0x0500` CIE aggregator + `< 25%` quality & `65 s` fail-closed guards)
 - `60_presentation/` — `ws_json_codec.{h,c}` (`EFR32_Flutter` `VitalsReading.fromJson()` JSON + `flash_zone.push/pull` & `ir.*`/`plug.*` control router)
 - `70_application/75_core/` — `efr32_test_harness.{h,c}` (7-gate automated RF + HIL bench grader & JSON report emitter)
